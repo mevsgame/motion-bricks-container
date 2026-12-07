@@ -16,8 +16,8 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-DEFAULT_MODEL_DIR = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR", "/data/models"))
-DEFAULT_PRECISION = os.environ.get("MOTIONBRICKS_PRECISION", "fp32").lower()
+DEFAULT_MODEL_DIR = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR") or "/data/models")
+DEFAULT_PRECISION = (os.environ.get("MOTIONBRICKS_PRECISION") or "fp32").lower()
 
 HF_REPO_ID = "nvidia/MotionBricks"
 HF_SOMA_JOINTS_FILE = (

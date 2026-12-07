@@ -649,11 +649,13 @@ def test_poses_upload_soma77_and_generate_all_formats(test_client):
         ({"prompts": ["walk", "jump"]}, "prompts"),
         ({"constraints": [{"type": "root2d"}]}, "constraints"),
         ({"start_pose": "a", "end_pose": "b", "format": "bvh"}, "bvh"),
+        ({"start_pose": "a", "end_pose": "b", "options": {"include_bvh": True}}, "bvh"),
         ({"start_pose": "a", "end_pose": "b", "seed": 42}, "seed"),
         ({"start_pose": "a", "end_pose": "b", "steps": 25}, "steps"),
         ({"start_pose": "a", "end_pose": "b", "diffusion_steps": 50}, "steps"),
         ({"start_pose": "a", "end_pose": "b", "cfg_weight": 2.0}, "cfg"),
         ({"start_pose": "a", "end_pose": "b", "cfg_scale": 5.0}, "cfg"),
+        ({"start_pose": "a", "end_pose": "b", "cfg_scale": [2.0, 2.0]}, "cfg"),
         ({"start_pose": "a", "end_pose": "b", "num_samples": 2}, "num_samples"),
         ({"mode": "text_to_motion"}, "mode"),
     ],
@@ -665,6 +667,36 @@ def test_unsupported_features_return_400_with_feature_key(test_client, payload, 
     body = resp.json()
     assert "detail" in body
     assert body["unsupported_feature"] == expected_feature
+
+
+def test_empty_optional_lists_treated_as_unset(test_client):
+    client, _, _ = test_client
+    pose_bytes = _make_pose_npz_bytes(_make_shifted_pose(dx=0.0, dz=0.0))
+    assert client.post(
+        "/poses/upload",
+        data={"name": "empty_list_start", "frame": "0"},
+        files={"file": ("start.npz", pose_bytes, "application/octet-stream")},
+    ).status_code == 200
+    assert client.post(
+        "/poses/upload",
+        data={"name": "empty_list_end", "frame": "0"},
+        files={"file": ("end.npz", _make_pose_npz_bytes(_make_shifted_pose(dz=1.0)), "application/octet-stream")},
+    ).status_code == 200
+
+    resp = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "empty_list_start",
+            "end_pose": "empty_list_end",
+            "prompts": [],
+            "durations": [],
+            "constraints": [],
+            "num_frames": 26,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-motion-num-frames"] == "26"
 
 
 def test_loading_state_returns_503_and_path_traversal_blocked(test_client):

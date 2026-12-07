@@ -129,9 +129,9 @@ def _select_ort_providers(requested_backend: str) -> tuple[list[Any], EngineHard
 
     available = set(ort.get_available_providers())
     backend = requested_backend.lower()
-    use_trt = os.environ.get("MOTIONBRICKS_USE_TRT", "0") in ("1", "true", "yes")
-    trt_cache = Path(os.environ.get("MOTIONBRICKS_TRT_CACHE_DIR", "/data/trt_cache"))
-    ov_cache = Path(os.environ.get("MOTIONBRICKS_OV_CACHE_DIR", "/data/ov_cache"))
+    use_trt = (os.environ.get("MOTIONBRICKS_USE_TRT") or "0").lower() in ("1", "true", "yes")
+    trt_cache = Path(os.environ.get("MOTIONBRICKS_TRT_CACHE_DIR") or "/data/trt_cache")
+    ov_cache = Path(os.environ.get("MOTIONBRICKS_OV_CACHE_DIR") or "/data/ov_cache")
 
     providers: list[Any] = []
     if backend in ("cuda", "tensorrt"):
@@ -143,7 +143,7 @@ def _select_ort_providers(requested_backend: str) -> tuple[list[Any], EngineHard
                     {
                         "trt_engine_cache_enable": True,
                         "trt_engine_cache_path": str(trt_cache),
-                        "trt_fp16_enable": os.environ.get("MOTIONBRICKS_PRECISION", "fp32").lower() == "fp16",
+                        "trt_fp16_enable": (os.environ.get("MOTIONBRICKS_PRECISION") or "fp32").lower() == "fp16",
                     },
                 )
             )

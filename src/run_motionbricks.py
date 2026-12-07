@@ -85,7 +85,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(os.environ.get("MOTIONBRICKS_OUTPUT_DIR", "/data/outputs")) / "motion_cli.npz",
+        default=Path(os.environ.get("MOTIONBRICKS_OUTPUT_DIR") or "/data/outputs") / "motion_cli.npz",
         help="Output .npz path.",
     )
     parser.add_argument(
@@ -103,7 +103,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument(
         "--backend",
         choices=("cuda", "xpu", "cpu"),
-        default=os.environ.get("MOTIONBRICKS_BACKEND", "cpu"),
+        default=os.environ.get("MOTIONBRICKS_BACKEND") or "cpu",
         help="Execution backend (default: $MOTIONBRICKS_BACKEND or cpu).",
     )
     parser.add_argument(

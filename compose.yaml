@@ -19,7 +19,7 @@ services:
       - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
       - MOTIONBRICKS_PORT=8002
       - LOCAL_CACHE=${LOCAL_CACHE:-false}
-      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_TOKEN
     entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
 
   motion-bricks-cuda:
@@ -46,7 +46,7 @@ services:
       - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
       - MOTIONBRICKS_PORT=8002
       - LOCAL_CACHE=${LOCAL_CACHE:-false}
-      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_TOKEN
     entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
 
   motion-bricks-cpu:
@@ -65,5 +65,5 @@ services:
       - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
       - MOTIONBRICKS_PORT=8002
       - LOCAL_CACHE=${LOCAL_CACHE:-false}
-      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_TOKEN
     entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]

@@ -79,11 +79,13 @@ COORDINATE_SYSTEM: dict[str, Any] = {
 
 POSE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
+_DEFAULT_OUTPUT_DIR = Path(os.environ.get("MOTIONBRICKS_OUTPUT_DIR") or "/data/outputs")
+
 _STATE: dict[str, Any] = {
     "engine": None,
     "lock": threading.Lock(),
-    "output_dir": Path(os.environ.get("MOTIONBRICKS_OUTPUT_DIR", "/data/outputs")),
-    "poses_dir": Path(os.environ.get("MOTIONBRICKS_OUTPUT_DIR", "/data/outputs")) / "poses",
+    "output_dir": _DEFAULT_OUTPUT_DIR,
+    "poses_dir": _DEFAULT_OUTPUT_DIR / "poses",
 }
 
 
@@ -136,9 +138,9 @@ async def lifespan(_app: FastAPI):
     skip_load = os.environ.get("MOTIONBRICKS_SKIP_LOAD", "0").lower() in ("1", "true", "yes")
     if not skip_load and _STATE["engine"] is None:
         model_id, precision = _parse_model_and_precision()
-        model_dir = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR", "/data/models"))
-        backend = os.environ.get("MOTIONBRICKS_BACKEND", "cpu")
-        auto_download = os.environ.get("MOTIONBRICKS_AUTO_DOWNLOAD", "1").lower() not in ("0", "false", "no")
+        model_dir = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR") or "/data/models")
+        backend = os.environ.get("MOTIONBRICKS_BACKEND") or "cpu"
+        auto_download = (os.environ.get("MOTIONBRICKS_AUTO_DOWNLOAD") or "1").lower() not in ("0", "false", "no")
         t0 = time.perf_counter()
         engine = MotionBricksEngine.from_model_dir(
             model_dir=model_dir,
@@ -208,7 +210,7 @@ class GenerateRequest(BaseModel):
     steps: Optional[int] = Field(None, description="Unsupported by MotionBricks (returns HTTP 400).")
     diffusion_steps: Optional[int] = Field(None, description="Legacy alias for steps (unsupported).")
     cfg_weight: Optional[Union[float, list[float]]] = Field(None, description="Unsupported by MotionBricks.")
-    cfg_scale: Optional[float] = Field(None, description="Alias for cfg_weight (unsupported).")
+    cfg_scale: Optional[Union[float, list[float]]] = Field(None, description="Alias for cfg_weight (unsupported).")
     post_processing: Optional[bool] = Field(
         None,
         description="Apply endpoint diff correction (default True).",
@@ -369,22 +371,22 @@ def _validate_request_capabilities(req: GenerateRequest) -> str:
             "prompt",
             "MotionBricks is a pose-conditioned motion model and does not support text prompts.",
         )
-    if req.prompts is not None:
+    if req.prompts:
         raise UnsupportedFeatureError(
             "prompts",
             "MotionBricks is a pose-conditioned motion model and does not support text prompts.",
         )
-    if req.durations is not None:
+    if req.durations:
         raise UnsupportedFeatureError(
             "durations",
             "MotionBricks does not support multi-prompt 'durations' lists.",
         )
-    if req.constraints is not None:
+    if req.constraints:
         raise UnsupportedFeatureError(
             "constraints",
             "MotionBricks does not support Kimodo trajectory/keyframe constraints; use context_poses/target_poses.",
         )
-    if req.format == "bvh":
+    if req.format == "bvh" or bool((req.options or {}).get("include_bvh", False)):
         raise UnsupportedFeatureError(
             "bvh",
             "MotionBricks does not export .bvh; request format='npz', 'links', or 'json'.",
@@ -434,7 +436,7 @@ def health():
     engine: Optional[MotionBricksEngine] = _STATE["engine"]
     if engine is None:
         model_id, _ = _parse_model_and_precision()
-        backend = os.environ.get("MOTIONBRICKS_BACKEND", "cpu")
+        backend = os.environ.get("MOTIONBRICKS_BACKEND") or "cpu"
         return {
             "status": "loading",
             "api_version": API_VERSION,
@@ -746,6 +748,6 @@ def generate(req: GenerateRequest, request: Request):
 
 
 if __name__ == "__main__":
-    host = os.environ.get("MOTIONBRICKS_HOST", "0.0.0.0")
-    port = int(os.environ.get("MOTIONBRICKS_PORT", "8002"))
+    host = os.environ.get("MOTIONBRICKS_HOST") or "0.0.0.0"
+    port = int(os.environ.get("MOTIONBRICKS_PORT") or "8002")
     uvicorn.run(app, host=host, port=port, log_level="info")
