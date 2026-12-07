@@ -156,16 +156,43 @@ def _resolve_backend() -> str:
     return raw or "cpu"
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    _ensure_dirs()
-    skip_load = os.environ.get("MOTIONBRICKS_SKIP_LOAD", "0").lower() in ("1", "true", "yes")
-    if not skip_load and _STATE["engine"] is None:
+_STARTUP_LOCK = threading.Lock()
+_STARTUP: dict[str, Any] = {
+    "stage": "initializing",
+    "message": "Starting server...",
+    "started_at": time.monotonic(),
+    "error": None,
+}
+
+
+def _set_startup(stage: str, message: str, error: Optional[str] = None) -> None:
+    with _STARTUP_LOCK:
+        _STARTUP["stage"] = stage
+        _STARTUP["message"] = message
+        _STARTUP["error"] = error
+
+
+def _startup_snapshot() -> dict[str, Any]:
+    with _STARTUP_LOCK:
+        return {
+            "stage": _STARTUP["stage"],
+            "message": _STARTUP["message"],
+            "elapsed_secs": round(max(0.0, time.monotonic() - float(_STARTUP["started_at"])), 1),
+            "error": _STARTUP["error"],
+        }
+
+
+def _background_load_engine() -> None:
+    try:
+        t0 = time.perf_counter()
         model_id, precision = _parse_model_and_precision()
         model_dir = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR") or "/data/models")
         backend = _resolve_backend()
         auto_download = (os.environ.get("MOTIONBRICKS_AUTO_DOWNLOAD") or "1").lower() not in ("0", "false", "no")
-        t0 = time.perf_counter()
+        _set_startup(
+            "loading_model",
+            f"Downloading/loading {model_id} ({precision}) on {backend}...",
+        )
         engine = MotionBricksEngine.from_model_dir(
             model_dir=model_dir,
             precision=precision,
@@ -174,11 +201,32 @@ async def lifespan(_app: FastAPI):
             auto_download=auto_download,
         )
         _STATE["engine"] = engine
+        _set_startup("ready", "Ready")
         print(
             f"[motion-bricks-api] Loaded {engine.model_id} on {engine.hardware.device} "
             f"({engine.hardware.backend}) in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
+    except Exception as exc:
+        _set_startup("error", f"Startup failed: {exc}", error=str(exc))
+        print(f"[motion-bricks-api] Startup failed: {exc}", flush=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _ensure_dirs()
+    skip_load = os.environ.get("MOTIONBRICKS_SKIP_LOAD", "0").lower() in ("1", "true", "yes")
+    if skip_load or _STATE["engine"] is not None:
+        if _STATE["engine"] is not None:
+            _set_startup("ready", "Ready")
+        yield
+        return
+
+    with _STARTUP_LOCK:
+        _STARTUP["started_at"] = time.monotonic()
+    _set_startup("initializing", "Starting MotionBricks background loader...")
+    loader = threading.Thread(target=_background_load_engine, name="motionbricks-loader", daemon=True)
+    loader.start()
     yield
 
 
@@ -649,23 +697,26 @@ def _validate_request_capabilities(req: GenerateRequest) -> str:
 @app.get("/health")
 def health():
     engine: Optional[MotionBricksEngine] = _STATE["engine"]
+    startup = _startup_snapshot()
     if engine is None:
         model_id, precision = _parse_model_and_precision()
         backend = _resolve_backend()
+        status = "error" if startup["error"] is not None else "loading"
         return {
-            "status": "loading",
+            "status": status,
             "api_version": API_VERSION,
             "provider": PROVIDER_ID,
             "model": model_id,
             "available_models": AVAILABLE_MODELS,
             "device": "cpu",
             "backend": backend,
-            "gpu": "loading",
+            "gpu": "error" if status == "error" else "loading",
             "quantization": precision,
             "fps": SOMA_30_FPS,
             "num_joints": SOMA_30_NUM_JOINTS,
             "vram_allocated_mb": 0.0,
             "vram_total_mb": 0.0,
+            "startup": startup,
             "capabilities": CAPABILITIES,
         }
 
@@ -684,6 +735,12 @@ def health():
         "num_joints": SOMA_30_NUM_JOINTS,
         "vram_allocated_mb": round(float(hw.vram_allocated_mb), 1),
         "vram_total_mb": round(float(hw.vram_total_mb), 1),
+        "startup": {
+            "stage": "ready",
+            "message": "Ready",
+            "elapsed_secs": startup["elapsed_secs"],
+            "error": None,
+        },
         "capabilities": CAPABILITIES,
     }
 

@@ -1187,3 +1187,30 @@ def test_multibrick_waypoints_chaining_across_over_58_frames(test_client):
         },
     )
     assert empty_wp.status_code == 400
+
+
+def test_health_startup_heartbeat_and_motion_quant(test_client, monkeypatch):
+    srv = api_server
+    client, _, _ = test_client
+    h_ready = client.get("/health").json()
+    assert h_ready["status"] == "ready"
+    assert h_ready["startup"]["stage"] == "ready"
+    assert h_ready["quantization"] in ("fp32", "fp16")
+
+    orig_engine = srv._STATE["engine"]
+    try:
+        srv._STATE["engine"] = None
+        monkeypatch.setenv("MOTION_QUANT", "fp16")
+        srv._set_startup("loading_model", "Downloading/loading MotionBricks...")
+        h_load = client.get("/health").json()
+        assert h_load["status"] == "loading"
+        assert h_load["quantization"] == "fp16"
+        assert h_load["startup"]["stage"] == "loading_model"
+
+        srv._set_startup("error", "Startup failed: bad onnx", error="bad onnx")
+        h_err = client.get("/health").json()
+        assert h_err["status"] == "error"
+        assert h_err["startup"]["error"] == "bad onnx"
+    finally:
+        srv._STATE["engine"] = orig_engine
+        srv._set_startup("ready", "Ready")
