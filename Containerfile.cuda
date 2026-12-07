@@ -1,0 +1,35 @@
+FROM python:3.12-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir uv
+
+WORKDIR /app
+
+# Slim pure-NumPy + ONNX Runtime GPU stack (no GUI, pyglet, imgui-bundle, or usd-core bloat).
+# Optional TensorRT EP is supported when TensorRT runtime libraries are available in the container.
+RUN uv venv --python 3.12 /app/.venv && \
+    uv pip install --python /app/.venv/bin/python \
+        "onnxruntime-gpu>=1.20.0" \
+        "numpy>=2.0.0" \
+        "fastapi>=0.115.0" \
+        "uvicorn[standard]>=0.32.0" \
+        "python-multipart>=0.0.12" \
+        "pydantic>=2.9.0" \
+        "huggingface-hub>=0.26.0" && \
+    rm -rf /root/.cache/uv
+
+COPY src/ /app/
+
+ENV HF_HOME=/data/huggingface
+ENV MOTIONBRICKS_MODEL_DIR=/data/models
+ENV MOTIONBRICKS_TRT_CACHE_DIR=/data/trt_cache
+ENV MOTIONBRICKS_OUTPUT_DIR=/data/outputs
+ENV MOTIONBRICKS_BACKEND=cuda
+ENV MOTIONBRICKS_PORT=8002
+ENV PYTHONUNBUFFERED=1
+
+EXPOSE 8002
+
+ENTRYPOINT ["/app/.venv/bin/python", "/app/run_motionbricks.py"]

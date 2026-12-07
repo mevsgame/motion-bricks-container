@@ -1,0 +1,34 @@
+FROM archlinux:latest
+
+RUN pacman -Syu --noconfirm && \
+    pacman -S --noconfirm intel-compute-runtime level-zero-loader ca-certificates curl uv && \
+    pacman -Scc --noconfirm
+
+WORKDIR /app
+
+# Intel XPU (OpenVINO GPU EP) + automatic CPU fallback via ONNX Runtime.
+# No PyTorch, Warp, TensorRT, pyglet, imgui-bundle, or usd-core required.
+RUN uv venv --python 3.12 /app/.venv && \
+    uv pip install --python /app/.venv/bin/python \
+        "onnxruntime-openvino>=1.20.0" \
+        "numpy>=2.0.0" \
+        "fastapi>=0.115.0" \
+        "uvicorn[standard]>=0.32.0" \
+        "python-multipart>=0.0.12" \
+        "pydantic>=2.9.0" \
+        "huggingface-hub>=0.26.0" && \
+    rm -rf /root/.cache/uv
+
+COPY src/ /app/
+
+ENV HF_HOME=/data/huggingface
+ENV MOTIONBRICKS_MODEL_DIR=/data/models
+ENV MOTIONBRICKS_OV_CACHE_DIR=/data/ov_cache
+ENV MOTIONBRICKS_OUTPUT_DIR=/data/outputs
+ENV MOTIONBRICKS_BACKEND=xpu
+ENV MOTIONBRICKS_PORT=8002
+ENV PYTHONUNBUFFERED=1
+
+EXPOSE 8002
+
+ENTRYPOINT ["/app/.venv/bin/python", "/app/run_motionbricks.py"]

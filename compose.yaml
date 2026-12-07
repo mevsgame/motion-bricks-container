@@ -1,0 +1,69 @@
+services:
+  motion-bricks-xpu:
+    image: motion-bricks-container:xpu
+    build:
+      context: .
+      dockerfile: Containerfile.xpu
+    profiles: ["xpu"]
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - keep-groups
+    ports:
+      - "${MOTIONBRICKS_PORT:-8002}:8002"
+    volumes:
+      - ./data:/data
+    environment:
+      - MOTIONBRICKS_BACKEND=xpu
+      - MOTIONBRICKS_MODEL=${MOTIONBRICKS_MODEL:-motionbricks-soma-rp-v1}
+      - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
+      - MOTIONBRICKS_PORT=8002
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+      - HF_TOKEN=${HF_TOKEN:-}
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
+
+  motion-bricks-cuda:
+    image: motion-bricks-container:cuda
+    build:
+      context: .
+      dockerfile: Containerfile.cuda
+    profiles: ["cuda"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "${MOTIONBRICKS_PORT:-8002}:8002"
+    volumes:
+      - ./data:/data
+    environment:
+      - MOTIONBRICKS_BACKEND=cuda
+      - MOTIONBRICKS_USE_TRT=${MOTIONBRICKS_USE_TRT:-0}
+      - MOTIONBRICKS_MODEL=${MOTIONBRICKS_MODEL:-motionbricks-soma-rp-v1}
+      - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
+      - MOTIONBRICKS_PORT=8002
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+      - HF_TOKEN=${HF_TOKEN:-}
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
+
+  motion-bricks-cpu:
+    image: motion-bricks-container:xpu
+    build:
+      context: .
+      dockerfile: Containerfile.xpu
+    profiles: ["cpu"]
+    ports:
+      - "${MOTIONBRICKS_PORT:-8002}:8002"
+    volumes:
+      - ./data:/data
+    environment:
+      - MOTIONBRICKS_BACKEND=cpu
+      - MOTIONBRICKS_MODEL=${MOTIONBRICKS_MODEL:-motionbricks-soma-rp-v1}
+      - MOTIONBRICKS_PRECISION=${MOTIONBRICKS_PRECISION:-fp32}
+      - MOTIONBRICKS_PORT=8002
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+      - HF_TOKEN=${HF_TOKEN:-}
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]

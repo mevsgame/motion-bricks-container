@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_DIR="${ROOT_DIR}/data"
+mkdir -p \
+  "${DATA_DIR}/huggingface" \
+  "${DATA_DIR}/models" \
+  "${DATA_DIR}/trt_cache" \
+  "${DATA_DIR}/ov_cache" \
+  "${DATA_DIR}/outputs/poses"
+
+if command -v podman >/dev/null 2>&1; then
+  RUNTIME="podman"
+elif command -v docker >/dev/null 2>&1; then
+  RUNTIME="docker"
+else
+  echo "Error: neither podman nor docker is installed." >&2
+  exit 1
+fi
+
+BACKEND="${MOTIONBRICKS_BACKEND:-}"
+if [ -z "${BACKEND}" ]; then
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    BACKEND="cuda"
+  elif [ -e /dev/dri/renderD128 ]; then
+    BACKEND="xpu"
+  else
+    BACKEND="cpu"
+  fi
+fi
+
+IMAGE_TAG="${BACKEND}"
+if [ "${IMAGE_TAG}" = "cpu" ]; then
+  IMAGE_TAG="xpu"
+fi
+IMAGE="motion-bricks-container:${IMAGE_TAG}"
+PORT="${MOTIONBRICKS_PORT:-8002}"
+
+GPU_FLAGS=()
+if [ "${BACKEND}" = "xpu" ]; then
+  if [ -e /dev/dri ]; then
+    GPU_FLAGS+=(--device /dev/dri)
+    if [ "${RUNTIME}" = "podman" ]; then
+      GPU_FLAGS+=(--group-add keep-groups)
+    fi
+  fi
+elif [ "${BACKEND}" = "cuda" ]; then
+  GPU_FLAGS+=(--gpus all)
+fi
+
+TTY_FLAGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_FLAGS=(-it)
+fi
+
+ENV_FLAGS=(-e "MOTIONBRICKS_BACKEND=${BACKEND}")
+for var in MOTIONBRICKS_MODEL MOTIONBRICKS_PRECISION MOTIONBRICKS_USE_TRT MOTIONBRICKS_AUTO_DOWNLOAD LOCAL_CACHE HF_TOKEN; do
+  if [ -n "${!var:-}" ]; then
+    ENV_FLAGS+=(-e "${var}=${!var}")
+  fi
+done
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  build)
+    target="${1:-${BACKEND}}"
+    case "${target}" in
+      cuda)
+        dockerfile="Containerfile.cuda"
+        tag="cuda"
+        ;;
+      xpu|cpu)
+        dockerfile="Containerfile.xpu"
+        tag="xpu"
+        ;;
+      *)
+        echo "Unknown build target: ${target}. Expected cuda, xpu, or cpu." >&2
+        exit 1
+        ;;
+    esac
+    exec "${RUNTIME}" build -t "motion-bricks-container:${tag}" -f "${ROOT_DIR}/${dockerfile}" "${ROOT_DIR}"
+    ;;
+  download-models)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/model_downloader.py "$@"
+    ;;
+  serve)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -p "${PORT}:8002" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/api_server.py
+    ;;
+  generate)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      "${IMAGE}" "$@"
+    ;;
+  health)
+    if command -v curl >/dev/null 2>&1; then
+      exec curl -fsS "http://127.0.0.1:${PORT}/health"
+    else
+      echo "Error: curl is required for the health command." >&2
+      exit 1
+    fi
+    ;;
+  help|-h|--help)
+    cat <<EOF
+Usage: ./motion-bricks-ctl <command> [args]
+
+Commands:
+  build [cuda|xpu|cpu]     Build the container image (auto-detects cuda/xpu/cpu by default)
+  download-models [args]   Download MotionBricks ONNX model & SOMA rig files into ./data/models
+  serve                    Start the FastAPI motion server on port \${MOTIONBRICKS_PORT:-8002}
+  generate [args...]       Run offline CLI generation (run_motionbricks.py) inside the container
+  health                   Query GET http://127.0.0.1:\${MOTIONBRICKS_PORT:-8002}/health
+
+Environment overrides:
+  MOTIONBRICKS_BACKEND=cuda|xpu|cpu     Force backend (default: auto-detect)
+  MOTIONBRICKS_PORT=8002                API port
+  MOTIONBRICKS_PRECISION=fp32|fp16      Model precision variant (default: fp32)
+  MOTIONBRICKS_USE_TRT=1                Enable TensorRT Execution Provider on CUDA
+  LOCAL_CACHE=true                      Skip online downloads after initial setup
+EOF
+    ;;
+  *)
+    echo "Unknown command: ${cmd}. Run './motion-bricks-ctl help'." >&2
+    exit 1
+    ;;
+esac
