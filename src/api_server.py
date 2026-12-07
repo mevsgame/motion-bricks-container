@@ -129,6 +129,14 @@ class UnsupportedFeatureError(Exception):
 
 def _parse_model_and_precision() -> tuple[str, str]:
     model_env = os.environ.get("MOTIONBRICKS_MODEL", DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID
+    quant_env = (os.environ.get("MOTION_QUANT") or "").strip().lower()
+    if quant_env:
+        if quant_env not in ("fp32", "fp16"):
+            raise ValueError(
+                f"Unsupported MOTION_QUANT={quant_env!r} for MotionBricks. Expected 'fp32' or 'fp16'."
+            )
+        return model_env, quant_env
+
     prec_env = os.environ.get("MOTIONBRICKS_PRECISION", "").strip().lower()
     if model_env.endswith("-fp16"):
         precision = prec_env or "fp16"
@@ -141,6 +149,13 @@ def _parse_model_and_precision() -> tuple[str, str]:
     return model_env, precision
 
 
+def _resolve_backend() -> str:
+    raw = (os.environ.get("MOTION_BACKEND") or os.environ.get("MOTIONBRICKS_BACKEND") or "cpu").strip().lower()
+    if raw == "nvidia":
+        return "cuda"
+    return raw or "cpu"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _ensure_dirs()
@@ -148,7 +163,7 @@ async def lifespan(_app: FastAPI):
     if not skip_load and _STATE["engine"] is None:
         model_id, precision = _parse_model_and_precision()
         model_dir = Path(os.environ.get("MOTIONBRICKS_MODEL_DIR") or "/data/models")
-        backend = os.environ.get("MOTIONBRICKS_BACKEND") or "cpu"
+        backend = _resolve_backend()
         auto_download = (os.environ.get("MOTIONBRICKS_AUTO_DOWNLOAD") or "1").lower() not in ("0", "false", "no")
         t0 = time.perf_counter()
         engine = MotionBricksEngine.from_model_dir(
@@ -635,8 +650,8 @@ def _validate_request_capabilities(req: GenerateRequest) -> str:
 def health():
     engine: Optional[MotionBricksEngine] = _STATE["engine"]
     if engine is None:
-        model_id, _ = _parse_model_and_precision()
-        backend = os.environ.get("MOTIONBRICKS_BACKEND") or "cpu"
+        model_id, precision = _parse_model_and_precision()
+        backend = _resolve_backend()
         return {
             "status": "loading",
             "api_version": API_VERSION,
@@ -646,6 +661,7 @@ def health():
             "device": "cpu",
             "backend": backend,
             "gpu": "loading",
+            "quantization": precision,
             "fps": SOMA_30_FPS,
             "num_joints": SOMA_30_NUM_JOINTS,
             "vram_allocated_mb": 0.0,
@@ -663,6 +679,7 @@ def health():
         "device": hw.device,
         "backend": hw.backend,
         "gpu": hw.gpu,
+        "quantization": getattr(engine, "precision", "fp32"),
         "fps": SOMA_30_FPS,
         "num_joints": SOMA_30_NUM_JOINTS,
         "vram_allocated_mb": round(float(hw.vram_allocated_mb), 1),
