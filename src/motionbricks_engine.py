@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Protocol, Sequence
 
@@ -49,6 +49,7 @@ from soma_skeleton import (
     compute_heading_from_hips,
     cont6d_to_matrix,
     correct_generated_diff,
+    default_rest_pose,
     forward_kinematics,
     global_to_local_rot_mats,
     load_rest_local_offsets,
@@ -57,6 +58,8 @@ from soma_skeleton import (
     normalize_motion_npz,
     quat_slerp_xyzw,
     quat_xyzw_to_matrix,
+    transform_pose_sequence_world,
+    transform_pose_world,
     trim_boundary_frames,
 )
 
@@ -97,6 +100,20 @@ class EngineHardwareInfo:
     providers: list[str]
     vram_allocated_mb: float = 0.0
     vram_total_mb: float = 0.0
+
+
+@dataclass
+class MotionWaypoint:
+    """Target waypoint for multi-brick chaining in MotionBricksEngine.generate."""
+
+    frame: Optional[int] = None
+    poses: list[dict[str, np.ndarray]] = field(default_factory=list)
+    position_xz: Optional[tuple[float, float]] = None
+    yaw: Optional[float] = None
+    condition_global_root: bool = True
+    condition_local_root: bool = True
+    condition_local_poses: bool = True
+    ik_pin_mask: Any = None
 
 
 def _detect_cuda_vram() -> tuple[float, float, str]:
@@ -206,6 +223,91 @@ def _select_ort_providers(requested_backend: str) -> tuple[list[Any], EngineHard
     )
 
 
+_CANONICAL_POSE_KEYS: tuple[str, ...] = (
+    "posed_joints",
+    "root_positions",
+    "local_rot_mats",
+    "global_rot_mats",
+    "foot_contacts",
+)
+
+
+def _expand_pose_frames(
+    poses: Sequence[dict[str, np.ndarray]],
+    rest_local_offsets: Optional[np.ndarray] = None,
+) -> list[dict[str, np.ndarray]]:
+    """Normalize and expand any K-frame pose dicts into sequential single-frame SOMA-30 dicts."""
+    expanded: list[dict[str, np.ndarray]] = []
+    for p in poses:
+        norm = normalize_motion_npz(p, rest_local_offsets=rest_local_offsets)
+        num_frames = int(norm["root_positions"].shape[0])
+        for t in range(num_frames):
+            expanded.append({k: norm[k][t : t + 1].copy() for k in _CANONICAL_POSE_KEYS})
+    return expanded
+
+
+def _parse_placement_dict(
+    placement: Optional[dict[str, Any]],
+    label: str = "placement",
+) -> tuple[Optional[tuple[float, float]], Optional[float]]:
+    """Extract validated (position_xz, yaw) from a placement dict."""
+    if placement is None:
+        return None, None
+    if not isinstance(placement, dict):
+        raise ValueError(f"{label} must be an object with optional 'position_xz' and 'yaw'.")
+
+    pos_raw = placement.get("position_xz")
+    pos_xz: Optional[tuple[float, float]] = None
+    if pos_raw is not None:
+        if (
+            not isinstance(pos_raw, (list, tuple))
+            or len(pos_raw) != 2
+            or any(isinstance(v, bool) for v in pos_raw)
+        ):
+            raise ValueError(f"{label}.position_xz must be a 2-element [x, z] list of numbers.")
+        x, z = float(pos_raw[0]), float(pos_raw[1])
+        if not (math.isfinite(x) and math.isfinite(z)):
+            raise ValueError(f"{label}.position_xz values must be finite numbers.")
+        pos_xz = (x, z)
+
+    yaw_raw = placement.get("yaw")
+    yaw: Optional[float] = None
+    if yaw_raw is not None:
+        if isinstance(yaw_raw, bool):
+            raise ValueError(f"{label}.yaw must be a number in radians.")
+        yaw = float(yaw_raw)
+        if not math.isfinite(yaw):
+            raise ValueError(f"{label}.yaw must be a finite number.")
+
+    return pos_xz, yaw
+
+
+def _synthesize_placed_target(
+    ref_pose: dict[str, np.ndarray],
+    position_xz: Optional[tuple[float, float]],
+    yaw: Optional[float],
+    rest_local_offsets: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Synthesize a 1-frame placed target pose for root-only steering.
+
+    When `yaw` is specified, starts from a neutral standing rest pose at `ref_pose`'s root height
+    so the resulting target heading in `global_root_values` equals `yaw` radians CCW from +Z.
+    When `yaw` is None, shifts `ref_pose` in XZ while preserving its heading and root height.
+    """
+    root_y = float(ref_pose["root_positions"][0, 1])
+    if yaw is not None:
+        base = default_rest_pose(root_height=root_y, rest_local_offsets=rest_local_offsets)
+    else:
+        base = {k: ref_pose[k][0:1].copy() for k in _CANONICAL_POSE_KEYS}
+    return transform_pose_world(
+        base,
+        position_xz=position_xz,
+        yaw=yaw,
+        anchor_frame=0,
+        rest_local_offsets=rest_local_offsets,
+    )
+
+
 def _pad_pose_sequence(poses: Sequence[dict[str, np.ndarray]], target_count: int = 4) -> dict[str, np.ndarray]:
     """Pad 1..4 single-frame SOMA-30 poses to exactly `target_count` frames by repeating the last."""
     if not poses:
@@ -218,7 +320,7 @@ def _pad_pose_sequence(poses: Sequence[dict[str, np.ndarray]], target_count: int
     single_frames = single_frames[:target_count]
     return {
         k: np.concatenate([f[k] for f in single_frames], axis=0)
-        for k in ("posed_joints", "root_positions", "local_rot_mats", "global_rot_mats", "foot_contacts")
+        for k in _CANONICAL_POSE_KEYS
     }
 
 
@@ -473,17 +575,22 @@ class MotionBricksEngine:
         target_poses: Sequence[dict[str, np.ndarray]],
         heading_alignment: tuple[float, float] = (1.0, 0.0),
         allowed_token_counts: Sequence[int] = DEFAULT_ALLOWED_TOKEN_COUNTS,
+        condition_global_root: bool = True,
+        condition_local_root: bool = True,
+        condition_local_poses: bool = True,
     ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, np.ndarray], Optional[dict[str, np.ndarray]]]:
         """Encode context (1..4) and target (0..4) SOMA-30 poses into the 7 ONNX input tensors."""
-        if not 1 <= len(context_poses) <= MODEL_CONTEXT_SLOTS:
-            raise ValueError(f"Expected 1 to {MODEL_CONTEXT_SLOTS} context poses, got {len(context_poses)}.")
-        if len(target_poses) > MODEL_TARGET_SLOTS:
-            raise ValueError(f"Expected 0 to {MODEL_TARGET_SLOTS} target poses, got {len(target_poses)}.")
+        ctx_frames = _expand_pose_frames(context_poses, self.rest_local_offsets)
+        tgt_frames = _expand_pose_frames(target_poses, self.rest_local_offsets)
+        if not 1 <= len(ctx_frames) <= MODEL_CONTEXT_SLOTS:
+            raise ValueError(f"Expected 1 to {MODEL_CONTEXT_SLOTS} context pose frames, got {len(ctx_frames)}.")
+        if len(tgt_frames) > MODEL_TARGET_SLOTS:
+            raise ValueError(f"Expected 0 to {MODEL_TARGET_SLOTS} target pose frames, got {len(tgt_frames)}.")
 
-        ctx_padded = _pad_pose_sequence(context_poses, MODEL_CONTEXT_SLOTS)
-        num_target = len(target_poses)
+        ctx_padded = _pad_pose_sequence(ctx_frames, MODEL_CONTEXT_SLOTS)
+        num_target = len(tgt_frames)
         if num_target > 0:
-            tgt_padded = _pad_pose_sequence(target_poses, MODEL_TARGET_SLOTS)
+            tgt_padded = _pad_pose_sequence(tgt_frames, MODEL_TARGET_SLOTS)
         else:
             # Dummy copy of last context pose for finite math; masked out via has_* = 0
             last_ctx = {k: ctx_padded[k][3:4] for k in ctx_padded}
@@ -538,13 +645,17 @@ class MotionBricksEngine:
         has_local_root_values = np.zeros((1, MODEL_TOTAL_SLOTS), dtype=np.int32)
         has_local_poses = np.zeros((1, MODEL_TOTAL_SLOTS), dtype=np.int32)
         for idx in range(MODEL_TOTAL_SLOTS):
-            val = 1 if idx < (MODEL_CONTEXT_SLOTS + num_target) else 0
-            has_global_root_values[0, idx] = val
-            has_local_poses[0, idx] = val
-            if idx == (MODEL_CONTEXT_SLOTS - 1) or idx == (MODEL_CONTEXT_SLOTS + num_target - 1):
-                has_local_root_values[0, idx] = 0
-            else:
-                has_local_root_values[0, idx] = val
+            if idx < MODEL_CONTEXT_SLOTS:
+                has_global_root_values[0, idx] = 1
+                has_local_poses[0, idx] = 1
+                has_local_root_values[0, idx] = 0 if idx == (MODEL_CONTEXT_SLOTS - 1) else 1
+            elif idx < (MODEL_CONTEXT_SLOTS + num_target):
+                has_global_root_values[0, idx] = 1 if condition_global_root else 0
+                has_local_poses[0, idx] = 1 if condition_local_poses else 0
+                if idx == (MODEL_CONTEXT_SLOTS + num_target - 1):
+                    has_local_root_values[0, idx] = 0
+                else:
+                    has_local_root_values[0, idx] = 1 if condition_local_root else 0
 
         allowed_mask = np.zeros((1, MODEL_MAX_TOKEN_COUNT - MODEL_MIN_TOKEN_COUNT + 1), dtype=np.int32)
         for tc in allowed_token_counts:
@@ -580,6 +691,8 @@ class MotionBricksEngine:
         post_processing: bool = True,
         target_frame_count: Optional[int] = None,
         ik_pin_limbs: Sequence[str] = (),
+        condition_global_root: bool = True,
+        condition_local_poses: bool = True,
     ) -> dict[str, np.ndarray]:
         """Decode ONNX [1, 64, 366] + [1] outputs into canonical SOMA-30 arrays."""
         num_tokens = int(np.asarray(pred_num_tokens).reshape(-1)[0])
@@ -616,8 +729,16 @@ class MotionBricksEngine:
         foot_contacts = (foot_contacts_raw >= 0.5).astype(bool)
 
         if post_processing:
-            end_root = first_target_pose["root_positions"][0] if first_target_pose is not None else None
-            end_local = first_target_pose["local_rot_mats"][0] if first_target_pose is not None else None
+            end_root = (
+                first_target_pose["root_positions"][0]
+                if (first_target_pose is not None and condition_global_root)
+                else None
+            )
+            end_local = (
+                first_target_pose["local_rot_mats"][0]
+                if (first_target_pose is not None and condition_local_poses)
+                else None
+            )
             root_positions, local_rot_mats = correct_generated_diff(
                 root_positions=root_positions,
                 local_rot_mats=local_rot_mats,
@@ -662,6 +783,9 @@ class MotionBricksEngine:
         post_processing: bool = True,
         target_frame_count: Optional[int] = None,
         ik_pin_limbs: Sequence[str] = (),
+        condition_global_root: bool = True,
+        condition_local_root: bool = True,
+        condition_local_poses: bool = True,
     ) -> dict[str, np.ndarray]:
         """Run one forward pass of the ONNX graph and decode into canonical SOMA-30 output."""
         feed, align_pos, align_rot, last_ctx, first_tgt = self.encode_onnx_inputs(
@@ -669,6 +793,9 @@ class MotionBricksEngine:
             target_poses=target_poses,
             heading_alignment=heading_alignment,
             allowed_token_counts=allowed_token_counts,
+            condition_global_root=condition_global_root,
+            condition_local_root=condition_local_root,
+            condition_local_poses=condition_local_poses,
         )
         outputs = self.session.run(["pred_global_motions", "pred_num_tokens"], feed)
         pred_global_motions, pred_num_tokens = outputs[0], outputs[1]
@@ -682,12 +809,282 @@ class MotionBricksEngine:
             post_processing=post_processing,
             target_frame_count=target_frame_count,
             ik_pin_limbs=ik_pin_limbs,
+            condition_global_root=condition_global_root,
+            condition_local_poses=condition_local_poses,
         )
 
     @staticmethod
     def _token_count_for_frames(desired_frames: int) -> int:
         tokens = math.ceil((desired_frames + 2 * MODEL_BOUNDARY_FRAMES) / MODEL_POSES_PER_TOKEN)
         return int(np.clip(tokens, MODEL_MIN_TOKEN_COUNT, MODEL_MAX_TOKEN_COUNT))
+
+    @staticmethod
+    def _resolve_waypoint_frames(
+        waypoints: Sequence[MotionWaypoint],
+        num_frames: int,
+        has_final_target: bool,
+    ) -> list[tuple[int, MotionWaypoint]]:
+        """Assign missing frames and validate sorted, unique waypoint frame indices in [1, num_frames]."""
+        count = len(waypoints)
+        frames: list[Optional[int]] = [wp.frame for wp in waypoints]
+
+        # Fill any missing waypoint frames by linear interpolation between known neighbors
+        if any(f is None for f in frames):
+            # Build list of (index, frame) anchors; virtual left anchor (-1, 0), virtual right anchor
+            right_idx = count if has_final_target else (count - 1)
+            anchors: list[tuple[int, int]] = [(-1, 0)]
+            for idx, f in enumerate(frames):
+                if f is not None:
+                    anchors.append((idx, int(f)))
+            if frames[-1] is None:
+                anchors.append((right_idx, num_frames))
+            elif has_final_target:
+                anchors.append((count, num_frames))
+
+            for a_i in range(len(anchors) - 1):
+                i0, f0 = anchors[a_i]
+                i1, f1 = anchors[a_i + 1]
+                gap = i1 - i0
+                if gap <= 1:
+                    continue
+                for step in range(1, gap):
+                    idx = i0 + step
+                    if 0 <= idx < count and frames[idx] is None:
+                        frames[idx] = int(round(f0 + (f1 - f0) * (step / float(gap))))
+            if frames[-1] is None:
+                frames[-1] = num_frames
+
+        resolved: list[tuple[int, MotionWaypoint]] = []
+        for idx, (f, wp) in enumerate(zip(frames, waypoints)):
+            assert f is not None
+            f_int = int(f)
+            if not 1 <= f_int <= num_frames:
+                raise ValueError(
+                    f"Waypoint {idx} frame={f_int} is outside valid range [1, {num_frames}]."
+                )
+            resolved.append((f_int, wp))
+
+        resolved.sort(key=lambda pair: pair[0])
+        for i in range(1, len(resolved)):
+            if resolved[i][0] == resolved[i - 1][0]:
+                raise ValueError(f"Duplicate waypoint frame={resolved[i][0]}.")
+        return resolved
+
+    def _interpolate_span_intermediate_target(
+        self,
+        span_start_anchor: dict[str, np.ndarray],
+        span_end_anchor: dict[str, np.ndarray],
+        alpha: float,
+        condition_local_poses: bool,
+    ) -> dict[str, np.ndarray]:
+        """Build an intermediate sub-brick target along a subdivided >58-frame span."""
+        if condition_local_poses:
+            return _interpolate_pose(span_start_anchor, span_end_anchor, alpha, self.rest_local_offsets)
+        a = float(np.clip(alpha, 0.0, 1.0))
+        s_root = span_start_anchor["root_positions"][0]
+        e_root = span_end_anchor["root_positions"][0]
+        mid_xz = (float((1.0 - a) * s_root[0] + a * e_root[0]), float((1.0 - a) * s_root[2] + a * e_root[2]))
+        s_h = compute_heading_from_hips(
+            span_start_anchor["posed_joints"][0, SOMA_30_RIGHT_LEG_IDX],
+            span_start_anchor["posed_joints"][0, SOMA_30_LEFT_LEG_IDX],
+        )
+        e_h = compute_heading_from_hips(
+            span_end_anchor["posed_joints"][0, SOMA_30_RIGHT_LEG_IDX],
+            span_end_anchor["posed_joints"][0, SOMA_30_LEFT_LEG_IDX],
+        )
+        dh = float(np.arctan2(np.sin(e_h - s_h), np.cos(e_h - s_h)))
+        mid_yaw = s_h + a * dh
+        return _synthesize_placed_target(span_start_anchor, mid_xz, mid_yaw, self.rest_local_offsets)
+
+    def _generate_with_waypoints(
+        self,
+        mode: str,
+        norm_ctx: list[dict[str, np.ndarray]],
+        norm_tgt: list[dict[str, np.ndarray]],
+        waypoints: Sequence[MotionWaypoint],
+        num_frames: int,
+        post_processing: bool,
+        heading_alignment: tuple[float, float],
+        allowed_token_counts: Optional[Sequence[int]],
+        early_trim: int,
+        pin_limbs: list[str],
+        condition_global_root: bool,
+        condition_local_root: bool,
+        condition_local_poses: bool,
+    ) -> dict[str, np.ndarray]:
+        """Split brick spans at explicit waypoint frames and auto-subdivide spans > 58 frames."""
+        has_final_target = mode == "pose_inbetweening" and len(norm_tgt) > 0
+        resolved_wps = self._resolve_waypoint_frames(waypoints, num_frames, has_final_target)
+
+        # Build span list: each span describes a segment ending at end_frame
+        spans: list[dict[str, Any]] = []
+        prev_frame = 0
+        for wp_frame, wp in resolved_wps:
+            span_len = wp_frame - prev_frame
+            if span_len <= 0:
+                raise ValueError(f"Waypoint frame={wp_frame} must be strictly greater than {prev_frame}.")
+
+            wp_poses = _expand_pose_frames(wp.poses, self.rest_local_offsets) if wp.poses else []
+            if len(wp_poses) > MODEL_TARGET_SLOTS:
+                raise ValueError(
+                    f"Waypoint at frame={wp_frame} has {len(wp_poses)} pose frames; max is {MODEL_TARGET_SLOTS}."
+                )
+            if not wp_poses and wp.position_xz is None and wp.yaw is None:
+                raise ValueError(
+                    f"Waypoint at frame={wp_frame} must specify pose/poses, position_xz, or yaw."
+                )
+            if not wp_poses and wp.condition_local_poses:
+                raise ValueError(
+                    f"Waypoint at frame={wp_frame} without pose/poses requires condition_local_poses=False."
+                )
+            if wp_poses and (wp.position_xz is not None or wp.yaw is not None):
+                wp_poses = transform_pose_sequence_world(
+                    wp_poses,
+                    position_xz=wp.position_xz,
+                    yaw=wp.yaw,
+                    anchor_frame=0,
+                    rest_local_offsets=self.rest_local_offsets,
+                )
+
+            spans.append(
+                {
+                    "span_len": span_len,
+                    "has_target": True,
+                    "poses": wp_poses,
+                    "position_xz": wp.position_xz,
+                    "yaw": wp.yaw,
+                    "condition_global_root": bool(wp.condition_global_root),
+                    "condition_local_root": bool(wp.condition_local_root),
+                    "condition_local_poses": bool(wp.condition_local_poses),
+                    "ik_pin_limbs": _parse_ik_pin_mask(wp.ik_pin_mask),
+                }
+            )
+            prev_frame = wp_frame
+
+        if prev_frame < num_frames:
+            spans.append(
+                {
+                    "span_len": num_frames - prev_frame,
+                    "has_target": has_final_target,
+                    "poses": norm_tgt if has_final_target else [],
+                    "position_xz": None,
+                    "yaw": None,
+                    "condition_global_root": condition_global_root,
+                    "condition_local_root": condition_local_root,
+                    "condition_local_poses": condition_local_poses,
+                    "ik_pin_limbs": pin_limbs if has_final_target else [],
+                }
+            )
+
+        effective_max = max(MODEL_MIN_VALID_FRAMES, MODEL_MAX_VALID_FRAMES - early_trim)
+        current_ctx = norm_ctx
+        segments: list[dict[str, np.ndarray]] = []
+
+        for s_idx, span in enumerate(spans):
+            is_last_span = s_idx == (len(spans) - 1)
+            span_len = int(span["span_len"])
+            span_max = MODEL_MAX_VALID_FRAMES if is_last_span else effective_max
+
+            if span_len <= span_max:
+                sub_lengths = [span_len]
+            else:
+                sub_count = max(2, math.ceil(span_len / effective_max))
+                base = span_len // sub_count
+                rem = span_len % sub_count
+                sub_lengths = [base + (1 if i < rem else 0) for i in range(sub_count)]
+
+            span_start_anchor = {k: current_ctx[-1][k][0:1] for k in _CANONICAL_POSE_KEYS}
+            if span["has_target"]:
+                if span["poses"]:
+                    resolved_span_targets = span["poses"]
+                else:
+                    resolved_span_targets = [
+                        _synthesize_placed_target(
+                            span_start_anchor,
+                            span["position_xz"],
+                            span["yaw"],
+                            self.rest_local_offsets,
+                        )
+                    ]
+                span_end_anchor = {k: resolved_span_targets[0][k][0:1] for k in _CANONICAL_POSE_KEYS}
+            else:
+                resolved_span_targets = []
+                span_end_anchor = None
+
+            sub_cum = 0
+            for b_idx, desired_len in enumerate(sub_lengths):
+                is_last_sub = b_idx == (len(sub_lengths) - 1)
+                is_very_last = is_last_span and is_last_sub
+                sub_cum += desired_len
+
+                single_total_brick = len(spans) == 1 and len(sub_lengths) == 1
+                gen_len = desired_len + (early_trim if not is_very_last else 0)
+                gen_len = int(np.clip(gen_len, 2, MODEL_MAX_VALID_FRAMES))
+
+                if single_total_brick and allowed_token_counts is not None:
+                    tokens = [int(t) for t in allowed_token_counts]
+                    trim_to: Optional[int] = None
+                else:
+                    tokens = [self._token_count_for_frames(max(gen_len, MODEL_MIN_VALID_FRAMES))]
+                    trim_to = gen_len
+
+                if not span["has_target"]:
+                    brick_targets: list[dict[str, np.ndarray]] = []
+                    b_cond_gr = True
+                    b_cond_lr = True
+                    b_cond_lp = True
+                    b_ik: Sequence[str] = ()
+                elif is_last_sub:
+                    brick_targets = resolved_span_targets
+                    b_cond_gr = span["condition_global_root"]
+                    b_cond_lr = span["condition_local_root"]
+                    b_cond_lp = span["condition_local_poses"]
+                    b_ik = span["ik_pin_limbs"]
+                else:
+                    alpha = sub_cum / float(span_len)
+                    mid_target = self._interpolate_span_intermediate_target(
+                        span_start_anchor,
+                        span_end_anchor,  # type: ignore[arg-type]
+                        alpha,
+                        span["condition_local_poses"],
+                    )
+                    brick_targets = [mid_target]
+                    b_cond_gr = span["condition_global_root"]
+                    b_cond_lr = False
+                    b_cond_lp = span["condition_local_poses"]
+                    b_ik = ()
+
+                brick_out = self.run_single_brick(
+                    context_poses=current_ctx,
+                    target_poses=brick_targets,
+                    heading_alignment=heading_alignment,
+                    allowed_token_counts=tokens,
+                    post_processing=post_processing,
+                    target_frame_count=trim_to,
+                    ik_pin_limbs=b_ik,
+                    condition_global_root=b_cond_gr,
+                    condition_local_root=b_cond_lr,
+                    condition_local_poses=b_cond_lp,
+                )
+
+                kept_len = (
+                    int(brick_out["root_positions"].shape[0])
+                    if trim_to is None
+                    else min(desired_len, int(brick_out["root_positions"].shape[0]))
+                )
+                kept = {k: v[:kept_len] for k, v in brick_out.items()}
+                segments.append(kept)
+
+                tail_start = max(0, kept_len - MODEL_CONTEXT_SLOTS)
+                current_ctx = [
+                    {k: kept[k][t : t + 1].copy() for k in kept}
+                    for t in range(tail_start, kept_len)
+                ]
+
+        return {
+            k: np.concatenate([seg[k] for seg in segments], axis=0)
+            for k in _CANONICAL_POSE_KEYS
+        }
 
     def generate(
         self,
@@ -701,13 +1098,20 @@ class MotionBricksEngine:
         transition_early_by_frames: int = 0,
         ik_pin_mask: Any = None,
         num_bricks: Optional[int] = None,
+        context_placement: Optional[dict[str, Any]] = None,
+        target_placement: Optional[dict[str, Any]] = None,
+        condition_global_root: bool = True,
+        condition_local_root: bool = True,
+        condition_local_poses: bool = True,
+        waypoints: Optional[Sequence[MotionWaypoint]] = None,
     ) -> dict[str, np.ndarray]:
         """Generate single-brick or multi-brick chained SOMA-30 motion.
 
         Args:
-            mode: "pose_inbetweening" (requires >=1 target pose) or "pose_continuation".
-            context_poses: 1..4 SOMA-30 (or SOMA-77) pose dicts representing recent context.
-            target_poses: 1..4 target poses for inbetweening; empty for continuation.
+            mode: "pose_inbetweening" (requires >=1 target pose, root-only target_placement, or waypoints)
+                or "pose_continuation".
+            context_poses: 1..4 SOMA-30 (or SOMA-77) pose dicts (multi-frame slices auto-expanded).
+            target_poses: 1..4 target poses for inbetweening; empty for continuation or root-only steering.
             num_frames: Desired total frame count in [18, 450].
             post_processing: Apply endpoint diff correction (correct_generated_diff).
             heading_alignment: (hx, hz) model-space heading alignment vector (default (1, 0)).
@@ -715,11 +1119,15 @@ class MotionBricksEngine:
             transition_early_by_frames: Trim tail frames before advancing to next brick in chains.
             ik_pin_mask: Optional limb IK pin specification (4-bool list, int mask, dict, or names).
             num_bricks: Optional explicit brick count override.
+            context_placement: Optional {"position_xz": [x, z], "yaw": rad} applied with last context frame anchor.
+            target_placement: Optional {"position_xz": [x, z], "yaw": rad} applied with first target frame anchor.
+            condition_global_root: Wire target global root conditioning & end-root diff correction.
+            condition_local_root: Wire target local root velocity conditioning.
+            condition_local_poses: Wire target local pose conditioning & end-rotation diff correction.
+            waypoints: Optional list of MotionWaypoint objects splitting brick spans at waypoint frames.
         """
         if mode not in ("pose_inbetweening", "pose_continuation"):
             raise ValueError(f"Unsupported mode '{mode}'.")
-        if mode == "pose_inbetweening" and len(target_poses) == 0:
-            raise ValueError("mode='pose_inbetweening' requires at least one target pose.")
         if not MODEL_MIN_VALID_FRAMES <= num_frames <= MAX_CHAINED_FRAMES:
             raise ValueError(
                 f"num_frames={num_frames} out of range [{MODEL_MIN_VALID_FRAMES}, {MAX_CHAINED_FRAMES}]."
@@ -727,8 +1135,71 @@ class MotionBricksEngine:
 
         early_trim = max(0, int(transition_early_by_frames))
         pin_limbs = _parse_ik_pin_mask(ik_pin_mask)
-        norm_ctx = [normalize_motion_npz(p, self.rest_local_offsets) for p in context_poses]
-        norm_tgt = [normalize_motion_npz(p, self.rest_local_offsets) for p in target_poses]
+        cond_gr = bool(condition_global_root)
+        cond_lr = bool(condition_local_root)
+        cond_lp = bool(condition_local_poses)
+
+        norm_ctx = _expand_pose_frames(context_poses, self.rest_local_offsets)
+        if not 1 <= len(norm_ctx) <= MODEL_CONTEXT_SLOTS:
+            raise ValueError(
+                f"Expected 1 to {MODEL_CONTEXT_SLOTS} context pose frames, got {len(norm_ctx)}."
+            )
+
+        ctx_pos_xz, ctx_yaw = _parse_placement_dict(context_placement, "context_placement")
+        if ctx_pos_xz is not None or ctx_yaw is not None:
+            norm_ctx = transform_pose_sequence_world(
+                norm_ctx,
+                position_xz=ctx_pos_xz,
+                yaw=ctx_yaw,
+                anchor_frame=-1,
+                rest_local_offsets=self.rest_local_offsets,
+            )
+
+        norm_tgt = _expand_pose_frames(target_poses, self.rest_local_offsets) if target_poses else []
+        if len(norm_tgt) > MODEL_TARGET_SLOTS:
+            raise ValueError(
+                f"Expected 0 to {MODEL_TARGET_SLOTS} target pose frames, got {len(norm_tgt)}."
+            )
+
+        tgt_pos_xz, tgt_yaw = _parse_placement_dict(target_placement, "target_placement")
+        has_tgt_placement = tgt_pos_xz is not None or tgt_yaw is not None
+        if norm_tgt and has_tgt_placement:
+            norm_tgt = transform_pose_sequence_world(
+                norm_tgt,
+                position_xz=tgt_pos_xz,
+                yaw=tgt_yaw,
+                anchor_frame=0,
+                rest_local_offsets=self.rest_local_offsets,
+            )
+        elif not norm_tgt and mode == "pose_inbetweening" and has_tgt_placement and not cond_lp:
+            # Root-only steering: synthesize a placed target frame from last context (or rest pose with yaw)
+            synth = _synthesize_placed_target(norm_ctx[-1], tgt_pos_xz, tgt_yaw, self.rest_local_offsets)
+            norm_tgt = [synth]
+
+        has_waypoints = bool(waypoints)
+        if mode == "pose_inbetweening" and len(norm_tgt) == 0 and not has_waypoints:
+            raise ValueError(
+                "mode='pose_inbetweening' requires at least one target pose "
+                "(or target_placement with condition_local_poses=False, or options.waypoints)."
+            )
+
+        # Waypoint-driven multi-brick chaining path
+        if has_waypoints:
+            return self._generate_with_waypoints(
+                mode=mode,
+                norm_ctx=norm_ctx,
+                norm_tgt=norm_tgt,
+                waypoints=waypoints,  # type: ignore[arg-type]
+                num_frames=num_frames,
+                post_processing=post_processing,
+                heading_alignment=heading_alignment,
+                allowed_token_counts=allowed_token_counts,
+                early_trim=early_trim,
+                pin_limbs=pin_limbs,
+                condition_global_root=cond_gr,
+                condition_local_root=cond_lr,
+                condition_local_poses=cond_lp,
+            )
 
         # Single-brick fast path
         if (num_bricks is None or num_bricks <= 1) and num_frames <= MODEL_MAX_VALID_FRAMES:
@@ -746,9 +1217,12 @@ class MotionBricksEngine:
                 post_processing=post_processing,
                 target_frame_count=trim_to,
                 ik_pin_limbs=pin_limbs,
+                condition_global_root=cond_gr,
+                condition_local_root=cond_lr,
+                condition_local_poses=cond_lp,
             )
 
-        # Multi-brick chaining path
+        # Multi-brick chaining path (no explicit waypoints)
         effective_max = max(MODEL_MIN_VALID_FRAMES, MODEL_MAX_VALID_FRAMES - early_trim)
         if num_bricks is not None:
             brick_count = max(1, int(num_bricks))
@@ -762,8 +1236,8 @@ class MotionBricksEngine:
         remainder = num_frames % brick_count
         brick_lengths = [base_len + (1 if i < remainder else 0) for i in range(brick_count)]
 
-        start_anchor = {k: norm_ctx[-1][k][0:1] for k in norm_ctx[-1]}
-        end_anchor = {k: norm_tgt[0][k][0:1] for k in norm_tgt[0]} if norm_tgt else None
+        start_anchor = {k: norm_ctx[-1][k][0:1] for k in _CANONICAL_POSE_KEYS}
+        end_anchor = {k: norm_tgt[0][k][0:1] for k in _CANONICAL_POSE_KEYS} if norm_tgt else None
 
         current_ctx = norm_ctx
         segments: list[dict[str, np.ndarray]] = []
@@ -784,14 +1258,20 @@ class MotionBricksEngine:
             if mode == "pose_inbetweening":
                 if is_last:
                     brick_targets = norm_tgt
+                    b_cond_gr, b_cond_lr, b_cond_lp = cond_gr, cond_lr, cond_lp
                 else:
                     alpha = cum_frames / float(num_frames)
-                    waypoint = _interpolate_pose(
-                        start_anchor, end_anchor, alpha, self.rest_local_offsets  # type: ignore[arg-type]
+                    waypoint = self._interpolate_span_intermediate_target(
+                        start_anchor,
+                        end_anchor,  # type: ignore[arg-type]
+                        alpha,
+                        cond_lp,
                     )
                     brick_targets = [waypoint]
+                    b_cond_gr, b_cond_lr, b_cond_lp = cond_gr, False, cond_lp
             else:
                 brick_targets = []
+                b_cond_gr, b_cond_lr, b_cond_lp = True, True, True
 
             brick_out = self.run_single_brick(
                 context_poses=current_ctx,
@@ -801,6 +1281,9 @@ class MotionBricksEngine:
                 post_processing=post_processing,
                 target_frame_count=gen_len,
                 ik_pin_limbs=pin_limbs if is_last else (),
+                condition_global_root=b_cond_gr,
+                condition_local_root=b_cond_lr,
+                condition_local_poses=b_cond_lp,
             )
 
             # Slice kept portion for this brick
@@ -817,5 +1300,5 @@ class MotionBricksEngine:
 
         return {
             k: np.concatenate([seg[k] for seg in segments], axis=0)
-            for k in ("posed_joints", "root_positions", "local_rot_mats", "global_rot_mats", "foot_contacts")
+            for k in _CANONICAL_POSE_KEYS
         }

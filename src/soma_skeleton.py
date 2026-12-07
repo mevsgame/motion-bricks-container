@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -641,24 +641,28 @@ def correct_generated_diff(
     start_pos_delta = s_root - roots[0]
     start_rot_delta = quat_mul_xyzw(quat_conj_xyzw(quats[0]), start_q)
 
-    has_end = end_root is not None and end_local_rots is not None
-    if has_end:
+    has_end_root = end_root is not None
+    if has_end_root:
         e_root = np.asarray(end_root, dtype=np.float32)
-        e_rots = np.asarray(end_local_rots, dtype=np.float32)
-        end_q = matrix_to_quat_xyzw(e_rots)
         end_pos_delta = e_root - roots[-1]
-        end_rot_delta = quat_mul_xyzw(quat_conj_xyzw(quats[-1]), end_q)
     else:
         end_pos_delta = np.zeros(3, dtype=np.float32)
+
+    has_end_rots = end_local_rots is not None
+    if has_end_rots:
+        e_rots = np.asarray(end_local_rots, dtype=np.float32)
+        end_q = matrix_to_quat_xyzw(e_rots)
+        end_rot_delta = quat_mul_xyzw(quat_conj_xyzw(quats[-1]), end_q)
+    else:
         end_rot_delta = id_q
 
     weights = np.linspace(0.0, 1.0, num_frames, dtype=np.float32)
     for t in range(num_frames):
         end_w = float(weights[t])
         start_w = 1.0 - end_w
-        roots[t] = roots[t] + start_pos_delta * start_w + (end_pos_delta * end_w if has_end else 0.0)
+        roots[t] = roots[t] + start_pos_delta * start_w + (end_pos_delta * end_w if has_end_root else 0.0)
         q_corr = quat_mul_xyzw(quats[t], quat_slerp_xyzw(id_q, start_rot_delta, start_w))
-        if has_end:
+        if has_end_rots:
             q_corr = quat_mul_xyzw(q_corr, quat_slerp_xyzw(id_q, end_rot_delta, end_w))
         quats[t] = q_corr
 
@@ -814,12 +818,19 @@ def normalize_motion_npz(
     }
 
 
-def extract_single_pose_frame(
+def extract_pose_frames(
     raw: dict[str, np.ndarray],
     frame: int = 0,
+    frame_count: int = 1,
     rest_local_offsets: Optional[np.ndarray] = None,
 ) -> dict[str, np.ndarray]:
-    """Extract a single canonical SOMA-30 pose frame (shape (1, ...)) from a 30- or 77-joint .npz."""
+    """Extract 1..4 consecutive canonical SOMA-30 pose frames (shape (K, ...)) from a 30- or 77-joint .npz.
+
+    Clamps the end of the slice cleanly if `frame + frame_count` exceeds the clip length,
+    and raises IndexError if the starting `frame` index is out of range.
+    """
+    if not 1 <= int(frame_count) <= MODEL_CONTEXT_SLOTS:
+        raise ValueError(f"frame_count must be between 1 and {MODEL_CONTEXT_SLOTS}, got {frame_count}.")
     norm = normalize_motion_npz(raw, rest_local_offsets=rest_local_offsets)
     total_frames = int(norm["root_positions"].shape[0])
     if total_frames == 0:
@@ -827,7 +838,102 @@ def extract_single_pose_frame(
     idx = frame if frame >= 0 else total_frames + frame
     if idx < 0 or idx >= total_frames:
         raise IndexError(f"Frame index {frame} out of range for motion with {total_frames} frames.")
-    return {k: v[idx : idx + 1].copy() for k, v in norm.items()}
+    end_idx = min(idx + int(frame_count), total_frames)
+    return {k: v[idx:end_idx].copy() for k, v in norm.items()}
+
+
+def extract_single_pose_frame(
+    raw: dict[str, np.ndarray],
+    frame: int = 0,
+    rest_local_offsets: Optional[np.ndarray] = None,
+) -> dict[str, np.ndarray]:
+    """Extract a single canonical SOMA-30 pose frame (shape (1, ...)) from a 30- or 77-joint .npz."""
+    return extract_pose_frames(raw, frame=frame, frame_count=1, rest_local_offsets=rest_local_offsets)
+
+
+def transform_pose_world(
+    pose: dict[str, np.ndarray],
+    position_xz: Optional[Sequence[float]] = None,
+    yaw: Optional[float] = None,
+    anchor_frame: int = 0,
+    rest_local_offsets: Optional[np.ndarray] = None,
+) -> dict[str, np.ndarray]:
+    """Rigidly place a canonical SOMA-30 pose or multi-frame pose slice in world space.
+
+    Translates `root_positions` and `posed_joints` in XZ so `anchor_frame` lands at `position_xz`
+    (preserving root Y and relative inter-frame motion), and rotates root orientation, global
+    rotations, and relative joint/inter-frame positions around `+Y` by `yaw` radians CCW
+    (preserving child local rotations).
+    """
+    norm = normalize_motion_npz(pose, rest_local_offsets=rest_local_offsets)
+    num_frames = int(norm["root_positions"].shape[0])
+    if num_frames == 0:
+        raise ValueError("Cannot place an empty pose.")
+
+    anchor_idx = anchor_frame if anchor_frame >= 0 else num_frames + anchor_frame
+    if anchor_idx < 0 or anchor_idx >= num_frames:
+        raise IndexError(f"anchor_frame {anchor_frame} out of range for {num_frames} frames.")
+
+    roots = norm["root_positions"].copy()
+    posed = norm["posed_joints"].copy()
+    local_rots = norm["local_rot_mats"].copy()
+    global_rots = norm["global_rot_mats"].copy()
+    foot_contacts = norm["foot_contacts"].copy()
+
+    anchor_root = roots[anchor_idx]
+    anchor_xz = np.array([anchor_root[0], 0.0, anchor_root[2]], dtype=np.float32)
+
+    if position_xz is not None:
+        if len(position_xz) != 2:
+            raise ValueError(f"position_xz must have 2 elements [x, z], got {len(position_xz)}.")
+        target_xz = np.array([float(position_xz[0]), 0.0, float(position_xz[1])], dtype=np.float32)
+    else:
+        target_xz = anchor_xz.copy()
+
+    if yaw is not None and abs(float(yaw)) > 1e-12:
+        r_yaw = rot_y_matrix(float(yaw))
+        rel_roots = roots - anchor_xz[None, :]
+        rel_posed = posed - anchor_xz[None, None, :]
+        roots = (target_xz[None, :] + np.einsum("ij,tj->ti", r_yaw, rel_roots)).astype(np.float32)
+        posed = (target_xz[None, None, :] + np.einsum("ij,tkj->tki", r_yaw, rel_posed)).astype(np.float32)
+        local_rots[:, 0] = np.einsum("ij,tjk->tik", r_yaw, local_rots[:, 0]).astype(np.float32)
+        global_rots = np.einsum("ij,tkjl->tkil", r_yaw, global_rots).astype(np.float32)
+    elif position_xz is not None:
+        delta_xz = target_xz - anchor_xz
+        roots = (roots + delta_xz[None, :]).astype(np.float32)
+        posed = (posed + delta_xz[None, None, :]).astype(np.float32)
+
+    return {
+        "posed_joints": posed,
+        "root_positions": roots,
+        "local_rot_mats": local_rots,
+        "global_rot_mats": global_rots,
+        "foot_contacts": foot_contacts,
+    }
+
+
+def transform_pose_sequence_world(
+    poses: Sequence[dict[str, np.ndarray]],
+    position_xz: Optional[Sequence[float]] = None,
+    yaw: Optional[float] = None,
+    anchor_frame: int = 0,
+    rest_local_offsets: Optional[np.ndarray] = None,
+) -> list[dict[str, np.ndarray]]:
+    """Apply `transform_pose_world` jointly across a sequence of 1-frame SOMA-30 poses."""
+    if not poses:
+        return []
+    keys = ("posed_joints", "root_positions", "local_rot_mats", "global_rot_mats", "foot_contacts")
+    normed = [normalize_motion_npz(p, rest_local_offsets=rest_local_offsets) for p in poses]
+    combined = {k: np.concatenate([p[k] for p in normed], axis=0) for k in keys}
+    placed = transform_pose_world(
+        combined,
+        position_xz=position_xz,
+        yaw=yaw,
+        anchor_frame=anchor_frame,
+        rest_local_offsets=rest_local_offsets,
+    )
+    total = int(placed["root_positions"].shape[0])
+    return [{k: placed[k][t : t + 1].copy() for k in keys} for t in range(total)]
 
 
 def default_rest_pose(

@@ -43,6 +43,7 @@ from soma_skeleton import (  # noqa: E402
     project_soma77_to_soma30,
     quat_xyzw_to_matrix,
     rot_y_matrix,
+    transform_pose_world,
     trim_boundary_frames,
 )
 
@@ -93,20 +94,24 @@ class MockMotionBricksOnnxSession:
         raw_frames = chosen_tokens * 4
 
         g_root = input_feed["global_root_values"][0]  # (8, 5)
-        has_target = int(input_feed["has_global_root_values"][0, 4]) == 1
+        has_target_root = int(input_feed["has_global_root_values"][0, 4]) == 1
+        has_target_pose = int(input_feed["has_local_poses"][0, 4]) == 1
         l_poses = input_feed["local_poses"][0]  # (8, 267)
 
         start_root = g_root[3, :3]
         start_rot6d = l_poses[3, 87:267].reshape(30, 6)
         start_child_pos = l_poses[3, :87]
 
-        if has_target:
+        if has_target_root:
             end_root = g_root[4, :3]
+        else:
+            # Continuation / pose-only: smoothly walk forward along +X in aligned model space
+            end_root = start_root + np.array([0.8, 0.0, 0.0], dtype=np.float32)
+
+        if has_target_pose:
             end_rot6d = l_poses[4, 87:267].reshape(30, 6)
             end_child_pos = l_poses[4, :87]
         else:
-            # Continuation: smoothly walk forward along +X in aligned model space
-            end_root = start_root + np.array([0.8, 0.0, 0.0], dtype=np.float32)
             end_rot6d = start_rot6d.copy()
             end_child_pos = start_child_pos.copy()
 
@@ -486,6 +491,12 @@ def test_health_and_skeleton_contract(test_client):
             "transition_early_by_frames",
             "ik_pin_mask",
             "num_bricks",
+            "context_placement",
+            "target_placement",
+            "condition_global_root",
+            "condition_local_root",
+            "condition_local_poses",
+            "waypoints",
         ],
     }
 
@@ -711,3 +722,468 @@ def test_loading_state_returns_503_and_path_traversal_blocked(test_client):
     resp = client.post("/generate", json={"start_pose": "x", "end_pose": "y"})
     assert resp.status_code == 503
     api_server.set_engine(engine)
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-Frame Pose Slices, World Placement, Masks & Waypoints Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_soma30_clip(num_frames: int = 8, arm_angle: float = 0.0) -> dict[str, np.ndarray]:
+    """Build a smooth multi-frame SOMA-30 walking clip moving along +Z with slight Y bob."""
+    frames = [
+        _make_shifted_pose(
+            dx=0.05 * t,
+            dy=0.01 * float(np.sin(t)),
+            dz=0.12 * t,
+            yaw_rad=0.05 * t,
+            arm_angle=arm_angle,
+        )
+        for t in range(num_frames)
+    ]
+    return {
+        k: np.concatenate([f[k] for f in frames], axis=0)
+        for k in ("posed_joints", "root_positions", "local_rot_mats", "global_rot_mats", "foot_contacts")
+    }
+
+
+def test_multiframe_pose_slice_upload_soma30_soma77_and_expansion(test_client):
+    client, mock_session, _ = test_client
+
+    # 1. Upload 4-frame SOMA-30 slice
+    clip30 = _make_soma30_clip(num_frames=8)
+    up30 = client.post(
+        "/poses/upload",
+        data={"name": "walk_ctx4", "frame": "2", "frame_count": "4"},
+        files={"file": ("clip30.npz", _make_pose_npz_bytes(clip30), "application/octet-stream")},
+    )
+    assert up30.status_code == 200
+    body30 = up30.json()
+    assert body30["frame_count"] == 4
+    assert body30["num_joints"] == 30
+    assert body30["source_num_joints"] == 30
+
+    # Verify saved .npz on disk has shape (4, 30, ...)
+    saved30_path = api_server._STATE["poses_dir"] / "walk_ctx4.npz"
+    with np.load(saved30_path, allow_pickle=False) as npz:
+        assert npz["posed_joints"].shape == (4, 30, 3)
+        assert npz["root_positions"].shape == (4, 3)
+        np.testing.assert_allclose(npz["root_positions"], clip30["root_positions"][2:6], atol=1e-5)
+
+    # 2. Upload 4-frame Kimodo SOMA-77 slice -> projected to (4, 30, ...)
+    soma77_bytes, global_77, _ = _make_soma77_npz_bytes()
+    up77 = client.post(
+        "/poses/upload",
+        data={"name": "kimodo_tgt4", "frame": "1", "frame_count": "4"},
+        files={"file": ("kimodo.npz", soma77_bytes, "application/octet-stream")},
+    )
+    assert up77.status_code == 200
+    assert up77.json()["frame_count"] == 4
+    assert up77.json()["source_num_joints"] == 77
+    saved77_path = api_server._STATE["poses_dir"] / "kimodo_tgt4.npz"
+    with np.load(saved77_path, allow_pickle=False) as npz:
+        assert npz["posed_joints"].shape == (4, 30, 3)
+        assert npz["foot_contacts"].shape == (4, 4)
+        rebuilt = local_to_global_rot_mats(npz["local_rot_mats"], SOMA_30_JOINT_PARENTS)
+        thumb_30 = SOMA_30_JOINT_NAMES.index("LeftHandThumbEnd")
+        thumb_77 = SOMA_77_JOINT_NAMES.index("LeftHandThumbEnd")
+        np.testing.assert_allclose(rebuilt[:, thumb_30], global_77[1:5, thumb_77], atol=1e-5)
+
+    # 3. Clean clamping when frame + frame_count exceeds clip length (5-frame SOMA-77, frame=3, count=4 -> 2 frames)
+    up_clamp = client.post(
+        "/poses/upload",
+        data={"name": "clamped_slice", "frame": "3", "frame_count": "4"},
+        files={"file": ("kimodo.npz", soma77_bytes, "application/octet-stream")},
+    )
+    assert up_clamp.status_code == 200
+    assert up_clamp.json()["frame_count"] == 2
+
+    # 4. Invalid frame_count (0 or 5) and out-of-range start frame return 400
+    for bad_fc in ("0", "5"):
+        bad = client.post(
+            "/poses/upload",
+            data={"name": "bad_fc", "frame": "0", "frame_count": bad_fc},
+            files={"file": ("clip30.npz", _make_pose_npz_bytes(clip30), "application/octet-stream")},
+        )
+        assert bad.status_code == 400
+    oob = client.post(
+        "/poses/upload",
+        data={"name": "oob_frame", "frame": "99", "frame_count": "2"},
+        files={"file": ("clip30.npz", _make_pose_npz_bytes(clip30), "application/octet-stream")},
+    )
+    assert oob.status_code == 400
+
+    # 5. Expanding 4-frame saved poses passed via start_pose & end_pose fills all 4 context & 4 target slots!
+    mock_session.calls.clear()
+    gen = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "walk_ctx4",
+            "end_pose": "kimodo_tgt4",
+            "num_frames": 30,
+            "format": "links",
+            "filename": "expanded_clip",
+        },
+    )
+    assert gen.status_code == 200
+    assert len(mock_session.calls) == 1
+    feed = mock_session.calls[0]
+    # All 4 context slots and all 4 target slots must be populated
+    np.testing.assert_array_equal(feed["has_global_root_values"][0], [1, 1, 1, 1, 1, 1, 1, 1])
+    np.testing.assert_array_equal(feed["has_local_poses"][0], [1, 1, 1, 1, 1, 1, 1, 1])
+    np.testing.assert_array_equal(feed["has_local_root_values"][0], [1, 1, 1, 0, 1, 1, 1, 0])
+    # Distinct context frames produce non-zero root linear velocities in slots 0..2
+    assert float(np.linalg.norm(feed["local_root_values"][0, 0, 1:3])) > 0.5
+    assert float(np.linalg.norm(feed["local_root_values"][0, 4, 1:3])) > 0.5
+
+    # 6. POST /poses with frame_count=4 extracts multi-frame slice from output file
+    save_multi = client.post(
+        "/poses",
+        json={"name": "out_slice4", "file": "expanded_clip.npz", "frame": 10, "frame_count": 4},
+    )
+    assert save_multi.status_code == 200
+    assert save_multi.json()["frame_count"] == 4
+
+    # 7. Exceeding 4 expanded frames (4 + 2 = 6) returns HTTP 400
+    overflow = client.post(
+        "/generate",
+        json={
+            "mode": "pose_continuation",
+            "context_poses": ["walk_ctx4", "clamped_slice"],
+            "num_frames": 24,
+        },
+    )
+    assert overflow.status_code == 400
+
+
+def test_transform_pose_world_math_and_placement_options(test_client):
+    client, mock_session, _ = test_client
+
+    # 1. Pure math verification on 4-frame clip with arm bend, initial offset, and motion
+    clip = _make_soma30_clip(num_frames=4, arm_angle=0.45)
+    orig_roots = clip["root_positions"].copy()
+    orig_local_children = clip["local_rot_mats"][:, 1:].copy()
+    orig_root_rots = clip["local_rot_mats"][:, 0].copy()
+    orig_globals = clip["global_rot_mats"].copy()
+
+    yaw = float(np.pi / 2.0)  # +90 deg CCW around +Y (+Z -> +X)
+    target_xz = [4.0, -2.5]
+    placed_ctx = transform_pose_world(clip, position_xz=target_xz, yaw=yaw, anchor_frame=-1)
+
+    # Last frame (anchor_frame=-1) lands at exact target_xz; root Y preserved on EVERY frame
+    np.testing.assert_allclose(placed_ctx["root_positions"][-1, [0, 2]], target_xz, atol=1e-5)
+    np.testing.assert_allclose(placed_ctx["root_positions"][:, 1], orig_roots[:, 1], atol=1e-5)
+
+    # Relative inter-frame displacement rotated rigidly by rot_y(yaw)
+    r_yaw = rot_y_matrix(yaw)
+    expected_disp = np.einsum("ij,tj->ti", r_yaw, np.diff(orig_roots, axis=0))
+    actual_disp = np.diff(placed_ctx["root_positions"], axis=0)
+    np.testing.assert_allclose(actual_disp, expected_disp, atol=1e-5)
+
+    # Root local rot rotated by r_yaw; child local rots UNTOUCHED; global rots rotated by r_yaw
+    np.testing.assert_allclose(
+        placed_ctx["local_rot_mats"][:, 0],
+        np.einsum("ij,tjk->tik", r_yaw, orig_root_rots),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(placed_ctx["local_rot_mats"][:, 1:], orig_local_children, atol=1e-6)
+    np.testing.assert_allclose(
+        placed_ctx["global_rot_mats"],
+        np.einsum("ij,tkjl->tkil", r_yaw, orig_globals),
+        atol=1e-5,
+    )
+    # FK consistency check
+    fk_posed, fk_glob = forward_kinematics(placed_ctx["root_positions"], placed_ctx["local_rot_mats"])
+    np.testing.assert_allclose(placed_ctx["posed_joints"], fk_posed, atol=1e-4)
+    np.testing.assert_allclose(placed_ctx["global_rot_mats"], fk_glob, atol=1e-5)
+
+    # Target anchor_frame=0 lands FIRST frame at exact target_xz
+    placed_tgt = transform_pose_world(clip, position_xz=[-1.0, 3.0], yaw=-0.6, anchor_frame=0)
+    np.testing.assert_allclose(placed_tgt["root_positions"][0, [0, 2]], [-1.0, 3.0], atol=1e-5)
+    np.testing.assert_allclose(placed_tgt["root_positions"][:, 1], orig_roots[:, 1], atol=1e-5)
+
+    # 2. HTTP /generate with options.context_placement and options.target_placement
+    assert client.post(
+        "/poses/upload",
+        data={"name": "place_ctx", "frame": "0", "frame_count": "4"},
+        files={"file": ("clip.npz", _make_pose_npz_bytes(clip), "application/octet-stream")},
+    ).status_code == 200
+    assert client.post(
+        "/poses/upload",
+        data={"name": "place_tgt", "frame": "0", "frame_count": "1"},
+        files={"file": ("tgt.npz", _make_pose_npz_bytes(_make_shifted_pose(arm_angle=-0.3)), "application/octet-stream")},
+    ).status_code == 200
+
+    mock_session.calls.clear()
+    resp = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "place_ctx",
+            "end_pose": "place_tgt",
+            "num_frames": 30,
+            "options": {
+                "context_placement": {"position_xz": [1.5, -0.5], "yaw": 0.4},
+                "target_placement": {"position_xz": [3.5, 2.0], "yaw": 1.2},
+            },
+        },
+    )
+    assert resp.status_code == 200
+    with np.load(io.BytesIO(resp.content), allow_pickle=False) as npz:
+        roots = npz["root_positions"]
+        # Frame 0 anchored to last context frame placement (preserving last context frame's Y)
+        np.testing.assert_allclose(roots[0, [0, 2]], [1.5, -0.5], atol=1e-4)
+        assert abs(float(roots[0, 1]) - float(orig_roots[-1, 1])) < 1e-4
+        # Frame -1 anchored to first target frame placement
+        np.testing.assert_allclose(roots[-1, [0, 2]], [3.5, 2.0], atol=1e-4)
+
+
+def test_conditioning_masks_root_only_steering_and_diff_gating(test_client):
+    client, mock_session, _ = test_client
+
+    # 1. Direct unit test of correct_generated_diff independent end_root / end_local_rots gating
+    start = _make_shifted_pose(dx=0.0, dz=0.0, yaw_rad=0.0, arm_angle=0.6)
+    end = _make_shifted_pose(dx=2.0, dz=1.0, yaw_rad=0.5, arm_angle=-0.5)
+    T = 20
+    raw_roots = np.linspace(start["root_positions"][0], np.array([0.5, 0.99, 0.2]), T).astype(np.float32)
+    raw_rots = np.repeat(start["local_rot_mats"], T, axis=0)
+
+    # End root ONLY (end_local_rots=None): end root snaps, end local rots remain untouched
+    r_only_roots, r_only_rots = correct_generated_diff(
+        raw_roots,
+        raw_rots,
+        start["root_positions"][0],
+        start["local_rot_mats"][0],
+        end_root=end["root_positions"][0],
+        end_local_rots=None,
+    )
+    np.testing.assert_allclose(r_only_roots[-1], end["root_positions"][0], atol=1e-5)
+    np.testing.assert_allclose(r_only_rots[-1], start["local_rot_mats"][0], atol=1e-4)
+
+    # End rots ONLY (end_root=None): end rots snap, end root remains untouched
+    p_only_roots, p_only_rots = correct_generated_diff(
+        raw_roots,
+        raw_rots,
+        start["root_positions"][0],
+        start["local_rot_mats"][0],
+        end_root=None,
+        end_local_rots=end["local_rot_mats"][0],
+    )
+    np.testing.assert_allclose(p_only_roots[-1], raw_roots[-1], atol=1e-5)
+    np.testing.assert_allclose(p_only_rots[-1], end["local_rot_mats"][0], atol=1e-4)
+
+    # 2. HTTP pose-only conditioning (condition_global_root=False, condition_local_root=False, condition_local_poses=True)
+    ctx_pose = _make_shifted_pose(dx=0.0, dz=0.0, arm_angle=0.7)
+    tgt_clip = _make_soma30_clip(num_frames=4, arm_angle=-0.6)
+    # Shift target clip far away so we can tell whether root snapped to it
+    tgt_far = transform_pose_world(tgt_clip, position_xz=[10.0, 10.0], anchor_frame=0)
+
+    assert client.post(
+        "/poses/upload",
+        data={"name": "mask_ctx", "frame": "0"},
+        files={"file": ("c.npz", _make_pose_npz_bytes(ctx_pose), "application/octet-stream")},
+    ).status_code == 200
+    assert client.post(
+        "/poses/upload",
+        data={"name": "mask_tgt4", "frame": "0", "frame_count": "4"},
+        files={"file": ("t.npz", _make_pose_npz_bytes(tgt_far), "application/octet-stream")},
+    ).status_code == 200
+
+    mock_session.calls.clear()
+    pose_only = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "mask_ctx",
+            "end_pose": "mask_tgt4",
+            "num_frames": 26,
+            "post_processing": True,
+            "options": {
+                "condition_global_root": False,
+                "condition_local_root": False,
+                "condition_local_poses": True,
+            },
+        },
+    )
+    assert pose_only.status_code == 200
+    feed = mock_session.calls[0]
+    np.testing.assert_array_equal(feed["has_global_root_values"][0], [1, 1, 1, 1, 0, 0, 0, 0])
+    np.testing.assert_array_equal(feed["has_local_root_values"][0], [1, 1, 1, 0, 0, 0, 0, 0])
+    np.testing.assert_array_equal(feed["has_local_poses"][0], [1, 1, 1, 1, 1, 1, 1, 1])
+    with np.load(io.BytesIO(pose_only.content), allow_pickle=False) as npz:
+        # Root must NOT be snapped to [10, 10] since condition_global_root=False
+        assert float(np.linalg.norm(npz["root_positions"][-1, [0, 2]] - np.array([10.0, 10.0]))) > 5.0
+        # Local arm rotation MUST match tgt_far[0] since condition_local_poses=True
+        np.testing.assert_allclose(npz["local_rot_mats"][-1, 11], tgt_far["local_rot_mats"][0, 11], atol=1e-4)
+
+    # 3. HTTP root-only steering (NO end_pose / target_poses; target_placement + condition_local_poses=False)
+    mock_session.calls.clear()
+    root_only = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "mask_ctx",
+            "num_frames": 30,
+            "post_processing": True,
+            "options": {
+                "target_placement": {"position_xz": [2.5, -1.5], "yaw": float(np.pi / 2.0)},
+                "condition_global_root": True,
+                "condition_local_poses": False,
+            },
+        },
+    )
+    assert root_only.status_code == 200
+    rfeed = mock_session.calls[0]
+    np.testing.assert_array_equal(rfeed["has_global_root_values"][0], [1, 1, 1, 1, 1, 0, 0, 0])
+    np.testing.assert_array_equal(rfeed["has_local_poses"][0], [1, 1, 1, 1, 0, 0, 0, 0])
+    with np.load(io.BytesIO(root_only.content), allow_pickle=False) as npz:
+        # End root lands at target_placement XZ and preserves context root Y
+        np.testing.assert_allclose(npz["root_positions"][-1, [0, 2]], [2.5, -1.5], atol=1e-4)
+        assert abs(float(npz["root_positions"][-1, 1]) - float(ctx_pose["root_positions"][0, 1])) < 1e-4
+        # End arm local rotation was NOT snapped to identity neutral pose (kept ctx_pose's bent arm!)
+        np.testing.assert_allclose(npz["local_rot_mats"][-1, 11], ctx_pose["local_rot_mats"][0, 11], atol=1e-4)
+
+    # 4. Omitting end_pose with target_placement when condition_local_poses=True (default) must return 400
+    bad_root = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "mask_ctx",
+            "num_frames": 30,
+            "options": {
+                "target_placement": {"position_xz": [2.5, -1.5]},
+            },
+        },
+    )
+    assert bad_root.status_code == 400
+
+
+def test_multibrick_waypoints_chaining_across_over_58_frames(test_client):
+    client, mock_session, _ = test_client
+
+    p_start = _make_shifted_pose(dx=0.0, dz=0.0, yaw_rad=0.0, arm_angle=0.2)
+    p_mid = _make_shifted_pose(dx=0.0, dz=0.0, yaw_rad=0.0, arm_angle=0.9)
+    p_end = _make_shifted_pose(dx=5.0, dz=0.0, yaw_rad=-0.4, arm_angle=-0.4)
+
+    for name, pose in (("wp_start", p_start), ("wp_mid", p_mid), ("wp_end", p_end)):
+        assert client.post(
+            "/poses/upload",
+            data={"name": name, "frame": "0"},
+            files={"file": (f"{name}.npz", _make_pose_npz_bytes(pose), "application/octet-stream")},
+        ).status_code == 200
+
+    # 140 frames split as:
+    #   Span 1: 0 -> 40 (len 40 <= 58 -> 1 brick): pose waypoint 'wp_mid' placed at [1.0, 2.0] with IK pins
+    #   Span 2: 40 -> 110 (len 70 > 58 -> auto-subdivided into 2 bricks of 35 + 35): root-only waypoint at [3.5, 2.5]
+    #   Span 3: 110 -> 140 (len 30 <= 58 -> 1 brick): final target 'wp_end' at [5.0, 0.0]
+    mock_session.calls.clear()
+    resp = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "wp_start",
+            "end_pose": "wp_end",
+            "num_frames": 140,
+            "post_processing": True,
+            "options": {
+                "waypoints": [
+                    {
+                        "frame": 40,
+                        "pose": "wp_mid",
+                        "position_xz": [1.0, 2.0],
+                        "yaw": 0.5,
+                        "ik_pin_mask": [True, True, False, False],
+                    },
+                    {
+                        "frame": 110,
+                        "position_xz": [3.5, 2.5],
+                        "yaw": -0.2,
+                        "condition_local_poses": False,
+                    },
+                ],
+            },
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-motion-num-frames"] == "140"
+    # 1 brick (0..40) + 2 subdivided bricks (40..75, 75..110) + 1 brick (110..140) = 4 ONNX calls
+    assert len(mock_session.calls) == 4
+    # Brick 0 (wp1): full pose + global root conditioned
+    assert int(mock_session.calls[0]["has_global_root_values"][0, 4]) == 1
+    assert int(mock_session.calls[0]["has_local_poses"][0, 4]) == 1
+    # Bricks 1 & 2 (span 2 subdivided for root-only wp2): global root conditioned, local poses masked out!
+    assert int(mock_session.calls[1]["has_global_root_values"][0, 4]) == 1
+    assert int(mock_session.calls[1]["has_local_poses"][0, 4]) == 0
+    assert int(mock_session.calls[2]["has_global_root_values"][0, 4]) == 1
+    assert int(mock_session.calls[2]["has_local_poses"][0, 4]) == 0
+    # Brick 3 (final wp_end): full pose + global root conditioned
+    assert int(mock_session.calls[3]["has_global_root_values"][0, 4]) == 1
+    assert int(mock_session.calls[3]["has_local_poses"][0, 4]) == 1
+
+    with np.load(io.BytesIO(resp.content), allow_pickle=False) as npz:
+        roots = npz["root_positions"]
+        locals_ = npz["local_rot_mats"]
+        assert roots.shape == (140, 3)
+        # Frame 0 matches start
+        np.testing.assert_allclose(roots[0, [0, 2]], [0.0, 0.0], atol=1e-4)
+        # Frame 39 (end of Span 1) lands at waypoint 1 placement [1.0, 2.0] with wp_mid's bent arm!
+        np.testing.assert_allclose(roots[39, [0, 2]], [1.0, 2.0], atol=1e-4)
+        np.testing.assert_allclose(locals_[39, 11], p_mid["local_rot_mats"][0, 11], atol=1e-4)
+        # Frame 109 (end of Span 2) lands at waypoint 2 root placement [3.5, 2.5]!
+        np.testing.assert_allclose(roots[109, [0, 2]], [3.5, 2.5], atol=1e-4)
+        # Frame 139 (end of Span 3) lands at final target wp_end [5.0, 0.0]!
+        np.testing.assert_allclose(roots[139, [0, 2]], [5.0, 0.0], atol=1e-4)
+        np.testing.assert_allclose(locals_[139, 11], p_end["local_rot_mats"][0, 11], atol=1e-4)
+
+    # Waypoints-only inbetweening (no top-level end_pose, omitted frames auto-spaced)
+    mock_session.calls.clear()
+    resp_auto = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "wp_start",
+            "num_frames": 90,
+            "options": {
+                "waypoints": [
+                    {"position_xz": [1.5, 0.0]},
+                    {"pose": "wp_end", "position_xz": [3.0, 1.0]},
+                ],
+            },
+        },
+    )
+    assert resp_auto.status_code == 200
+    assert resp_auto.headers["x-motion-num-frames"] == "90"
+    assert len(mock_session.calls) == 2
+    with np.load(io.BytesIO(resp_auto.content), allow_pickle=False) as npz:
+        assert npz["root_positions"].shape == (90, 3)
+        np.testing.assert_allclose(npz["root_positions"][44, [0, 2]], [1.5, 0.0], atol=1e-4)
+        np.testing.assert_allclose(npz["root_positions"][89, [0, 2]], [3.0, 1.0], atol=1e-4)
+
+    # Validation errors on malformed waypoints return 400
+    dup = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "wp_start",
+            "num_frames": 80,
+            "options": {
+                "waypoints": [
+                    {"frame": 40, "position_xz": [1.0, 0.0]},
+                    {"frame": 40, "position_xz": [2.0, 0.0]},
+                ],
+            },
+        },
+    )
+    assert dup.status_code == 400
+
+    empty_wp = client.post(
+        "/generate",
+        json={
+            "mode": "pose_inbetweening",
+            "start_pose": "wp_start",
+            "num_frames": 80,
+            "options": {"waypoints": [{"frame": 40}]},
+        },
+    )
+    assert empty_wp.status_code == 400

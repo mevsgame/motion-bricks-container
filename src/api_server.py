@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import threading
@@ -22,6 +23,7 @@ from motionbricks_engine import (
     AVAILABLE_MODELS,
     MAX_CHAINED_FRAMES,
     MotionBricksEngine,
+    MotionWaypoint,
 )
 from soma_skeleton import (
     MODEL_CONTEXT_SLOTS,
@@ -32,8 +34,9 @@ from soma_skeleton import (
     SOMA_30_JOINT_PARENTS,
     SOMA_30_NUM_JOINTS,
     SOMA_30_ROOT_IDX,
-    extract_single_pose_frame,
+    extract_pose_frames,
     matrix_to_quat_xyzw,
+    normalize_motion_npz,
 )
 
 PROVIDER_ID = "motion-bricks"
@@ -67,6 +70,12 @@ CAPABILITIES: dict[str, Any] = {
         "transition_early_by_frames",
         "ik_pin_mask",
         "num_bricks",
+        "context_placement",
+        "target_placement",
+        "condition_global_root",
+        "condition_local_root",
+        "condition_local_poses",
+        "waypoints",
     ],
 }
 
@@ -181,6 +190,7 @@ async def _handle_unsupported_feature(_request: Request, exc: UnsupportedFeature
 class PoseRef(BaseModel):
     file: str = Field(..., min_length=1, description="Filename of an existing .npz in /data/outputs.")
     frame: int = Field(0, description="Frame index to extract (supports negative indices like -1).")
+    frame_count: int = Field(1, description="Number of consecutive frames to extract (1-4, default 1).")
 
 
 PoseSpec = Union[str, PoseRef]
@@ -190,6 +200,7 @@ class SavePoseRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=64, description="Pose name (alphanumeric, _, -).")
     file: str = Field(..., min_length=1, description="Filename of an existing .npz in /data/outputs.")
     frame: int = Field(0, description="Frame index to extract (supports negative indices like -1).")
+    frame_count: int = Field(1, description="Number of consecutive frames to extract (1-4, default 1).")
 
 
 class GenerateRequest(BaseModel):
@@ -239,7 +250,9 @@ class GenerateRequest(BaseModel):
         default_factory=dict,
         description=(
             "Provider-specific extras: allowed_token_counts, heading_alignment, "
-            "transition_early_by_frames, ik_pin_mask, num_bricks."
+            "transition_early_by_frames, ik_pin_mask, num_bricks, context_placement, "
+            "target_placement, condition_global_root, condition_local_root, "
+            "condition_local_poses, waypoints."
         ),
     )
     format: str = Field(
@@ -319,7 +332,20 @@ def _save_canonical_npz_file(path: Path, motion: dict[str, np.ndarray]) -> None:
     path.write_bytes(_save_canonical_npz_bytes(motion))
 
 
-def _resolve_pose_spec(spec: PoseSpec, rest_local_offsets: Optional[np.ndarray]) -> dict[str, np.ndarray]:
+def _validate_frame_count(frame_count: int) -> int:
+    if isinstance(frame_count, bool) or not 1 <= int(frame_count) <= MODEL_CONTEXT_SLOTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"frame_count must be between 1 and {MODEL_CONTEXT_SLOTS}, got {frame_count}.",
+        )
+    return int(frame_count)
+
+
+def _resolve_pose_spec_frames(
+    spec: PoseSpec,
+    rest_local_offsets: Optional[np.ndarray],
+) -> list[dict[str, np.ndarray]]:
+    """Resolve a saved pose name or PoseRef into 1..K sequential single-frame SOMA-30 pose dicts."""
     _, poses_dir = _ensure_dirs()
     if isinstance(spec, str):
         valid_name = _validate_pose_name(spec)
@@ -327,16 +353,190 @@ def _resolve_pose_spec(spec: PoseSpec, rest_local_offsets: Optional[np.ndarray])
         if target.parent != poses_dir.resolve() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Saved pose not found: {valid_name}")
         raw = _load_npz_dict(target)
-        frame_idx = 0
-    else:
-        target = _validate_output_npz(spec.file)
-        raw = _load_npz_dict(target)
-        frame_idx = spec.frame
+        try:
+            norm = normalize_motion_npz(raw, rest_local_offsets=rest_local_offsets)
+        except (ValueError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        total = int(norm["root_positions"].shape[0])
+        if total == 0:
+            raise HTTPException(status_code=400, detail=f"Saved pose '{valid_name}' contains zero frames.")
+        return [{k: norm[k][t : t + 1].copy() for k in norm} for t in range(total)]
 
+    fc = _validate_frame_count(spec.frame_count)
+    target = _validate_output_npz(spec.file)
+    raw = _load_npz_dict(target)
     try:
-        return extract_single_pose_frame(raw, frame=frame_idx, rest_local_offsets=rest_local_offsets)
+        extracted = extract_pose_frames(
+            raw,
+            frame=spec.frame,
+            frame_count=fc,
+            rest_local_offsets=rest_local_offsets,
+        )
     except (ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    total = int(extracted["root_positions"].shape[0])
+    return [{k: extracted[k][t : t + 1].copy() for k in extracted} for t in range(total)]
+
+
+def _resolve_pose_specs(
+    specs: list[PoseSpec],
+    rest_local_offsets: Optional[np.ndarray],
+    max_slots: int,
+    label: str,
+) -> list[dict[str, np.ndarray]]:
+    expanded: list[dict[str, np.ndarray]] = []
+    for spec in specs:
+        expanded.extend(_resolve_pose_spec_frames(spec, rest_local_offsets))
+    if len(expanded) > max_slots:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {max_slots} {label} frames are supported, got {len(expanded)}.",
+        )
+    return expanded
+
+
+def _coerce_pose_spec(raw: Any, label: str) -> PoseSpec:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, dict):
+        try:
+            return PoseRef(**raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid pose reference in {label}: {exc}") from exc
+    raise HTTPException(status_code=400, detail=f"{label} must be a pose name string or {{file, frame}} object.")
+
+
+def _parse_optional_bool(opts: dict[str, Any], key: str, default: bool, prefix: str = "options") -> bool:
+    if key not in opts or opts[key] is None:
+        return default
+    val = opts[key]
+    if not isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"{prefix}.{key} must be a boolean.")
+    return val
+
+
+def _parse_position_xz(raw: Any, label: str) -> Optional[tuple[float, float]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2 or any(isinstance(v, bool) for v in raw):
+        raise HTTPException(status_code=400, detail=f"{label} must be a 2-element [x, z] list of numbers.")
+    try:
+        x, z = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"{label} must contain numeric [x, z] values.") from exc
+    if not (math.isfinite(x) and math.isfinite(z)):
+        raise HTTPException(status_code=400, detail=f"{label} values must be finite numbers.")
+    return (x, z)
+
+
+def _parse_optional_yaw(raw: Any, label: str) -> Optional[float]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail=f"{label} must be a number in radians.")
+    try:
+        yaw = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"{label} must be a numeric radian value.") from exc
+    if not math.isfinite(yaw):
+        raise HTTPException(status_code=400, detail=f"{label} must be a finite number.")
+    return yaw
+
+
+def _parse_placement_option(raw: Any, label: str) -> Optional[dict[str, Any]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail=f"{label} must be an object with optional position_xz and yaw.")
+    pos_xz = _parse_position_xz(raw.get("position_xz"), f"{label}.position_xz")
+    yaw = _parse_optional_yaw(raw.get("yaw"), f"{label}.yaw")
+    if pos_xz is None and yaw is None:
+        return None
+    return {"position_xz": pos_xz, "yaw": yaw}
+
+
+def _parse_waypoints_option(
+    raw_waypoints: Any,
+    rest_local_offsets: Optional[np.ndarray],
+    default_cond_gr: bool,
+    default_cond_lr: bool,
+    default_cond_lp: bool,
+) -> Optional[list[MotionWaypoint]]:
+    if raw_waypoints is None:
+        return None
+    if not isinstance(raw_waypoints, list):
+        raise HTTPException(status_code=400, detail="options.waypoints must be a list of waypoint objects.")
+    if len(raw_waypoints) == 0:
+        return None
+
+    parsed: list[MotionWaypoint] = []
+    for idx, item in enumerate(raw_waypoints):
+        prefix = f"options.waypoints[{idx}]"
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"{prefix} must be an object.")
+
+        frame_raw = item.get("frame")
+        frame_val: Optional[int] = None
+        if frame_raw is not None:
+            if isinstance(frame_raw, bool) or not isinstance(frame_raw, int):
+                raise HTTPException(status_code=400, detail=f"{prefix}.frame must be an integer.")
+            if frame_raw < 1:
+                raise HTTPException(status_code=400, detail=f"{prefix}.frame must be >= 1.")
+            frame_val = int(frame_raw)
+
+        poses_raw = item.get("poses")
+        pose_raw = item.get("pose")
+        wp_specs: list[PoseSpec] = []
+        if poses_raw is not None and len(poses_raw) > 0:
+            if not isinstance(poses_raw, list):
+                raise HTTPException(status_code=400, detail=f"{prefix}.poses must be a list of pose references.")
+            wp_specs = [_coerce_pose_spec(p, f"{prefix}.poses[{j}]") for j, p in enumerate(poses_raw)]
+        elif pose_raw is not None:
+            wp_specs = [_coerce_pose_spec(pose_raw, f"{prefix}.pose")]
+
+        wp_poses = (
+            _resolve_pose_specs(wp_specs, rest_local_offsets, MODEL_TARGET_SLOTS, f"{prefix} poses")
+            if wp_specs
+            else []
+        )
+
+        pos_xz = _parse_position_xz(item.get("position_xz"), f"{prefix}.position_xz")
+        yaw = _parse_optional_yaw(item.get("yaw"), f"{prefix}.yaw")
+
+        if not wp_poses and pos_xz is None and yaw is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{prefix} must specify at least one of 'pose', 'poses', 'position_xz', or 'yaw'.",
+            )
+
+        cond_gr = _parse_optional_bool(item, "condition_global_root", default_cond_gr, prefix=prefix)
+        cond_lr = _parse_optional_bool(item, "condition_local_root", default_cond_lr, prefix=prefix)
+        has_pose = len(wp_poses) > 0
+        cond_lp = _parse_optional_bool(
+            item,
+            "condition_local_poses",
+            default_cond_lp if has_pose else False,
+            prefix=prefix,
+        )
+        if not has_pose and cond_lp:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{prefix} has no pose/poses; set condition_local_poses=false for root-only waypoints.",
+            )
+
+        parsed.append(
+            MotionWaypoint(
+                frame=frame_val,
+                poses=wp_poses,
+                position_xz=pos_xz,
+                yaw=yaw,
+                condition_global_root=cond_gr,
+                condition_local_root=cond_lr,
+                condition_local_poses=cond_lp,
+                ik_pin_mask=item.get("ik_pin_mask"),
+            )
+        )
+    return parsed
 
 
 def _resolve_num_frames(req: GenerateRequest) -> int:
@@ -517,6 +717,7 @@ def list_poses():
 @app.post("/poses")
 def save_pose(req: SavePoseRequest):
     valid_name = _validate_pose_name(req.name)
+    frame_count = _validate_frame_count(req.frame_count)
     source_path = _validate_output_npz(req.file)
     raw = _load_npz_dict(source_path)
     source_joints = _detect_raw_joint_count(raw)
@@ -524,18 +725,25 @@ def save_pose(req: SavePoseRequest):
     engine: Optional[MotionBricksEngine] = _STATE["engine"]
     rest_offsets = engine.rest_local_offsets if engine is not None else None
     try:
-        single = extract_single_pose_frame(raw, frame=req.frame, rest_local_offsets=rest_offsets)
+        extracted = extract_pose_frames(
+            raw,
+            frame=req.frame,
+            frame_count=frame_count,
+            rest_local_offsets=rest_offsets,
+        )
     except (ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _, poses_dir = _ensure_dirs()
     target = poses_dir / f"{valid_name}.npz"
-    _save_canonical_npz_file(target, single)
+    _save_canonical_npz_file(target, extracted)
+    actual_frame_count = int(extracted["root_positions"].shape[0])
     return {
         "name": valid_name,
         "file": target.name,
         "source_file": req.file,
         "frame": req.frame,
+        "frame_count": actual_frame_count,
         "num_joints": SOMA_30_NUM_JOINTS,
         "source_num_joints": source_joints,
     }
@@ -546,8 +754,10 @@ async def upload_pose(
     name: str = Form(...),
     file: UploadFile = File(...),
     frame: int = Form(0),
+    frame_count: int = Form(1),
 ):
     valid_name = _validate_pose_name(name)
+    valid_frame_count = _validate_frame_count(frame_count)
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -561,17 +771,24 @@ async def upload_pose(
     engine: Optional[MotionBricksEngine] = _STATE["engine"]
     rest_offsets = engine.rest_local_offsets if engine is not None else None
     try:
-        single = extract_single_pose_frame(raw, frame=frame, rest_local_offsets=rest_offsets)
+        extracted = extract_pose_frames(
+            raw,
+            frame=frame,
+            frame_count=valid_frame_count,
+            rest_local_offsets=rest_offsets,
+        )
     except (ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _, poses_dir = _ensure_dirs()
     target = poses_dir / f"{valid_name}.npz"
-    _save_canonical_npz_file(target, single)
+    _save_canonical_npz_file(target, extracted)
+    actual_frame_count = int(extracted["root_positions"].shape[0])
     return {
         "name": valid_name,
         "file": target.name,
         "frame": frame,
+        "frame_count": actual_frame_count,
         "num_joints": SOMA_30_NUM_JOINTS,
         "source_num_joints": source_joints,
     }
@@ -599,7 +816,7 @@ def generate(req: GenerateRequest, request: Request):
 
     num_frames = _resolve_num_frames(req)
 
-    # Resolve context_poses (falls back to [start_pose])
+    # Resolve context_poses (falls back to [start_pose]) and expand any multi-frame slices
     ctx_specs: list[PoseSpec]
     if req.context_poses is not None and len(req.context_poses) > 0:
         ctx_specs = list(req.context_poses)
@@ -611,13 +828,9 @@ def generate(req: GenerateRequest, request: Request):
             detail="Provide 'context_poses' (1-4 poses) or 'start_pose' to condition MotionBricks.",
         )
 
-    if len(ctx_specs) > MODEL_CONTEXT_SLOTS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"At most {MODEL_CONTEXT_SLOTS} context_poses are supported, got {len(ctx_specs)}.",
-        )
+    context_poses = _resolve_pose_specs(ctx_specs, engine.rest_local_offsets, MODEL_CONTEXT_SLOTS, "context_poses")
 
-    # Resolve target_poses (falls back to [end_pose])
+    # Resolve target_poses (falls back to [end_pose]) and expand any multi-frame slices
     tgt_specs: list[PoseSpec]
     if req.target_poses is not None and len(req.target_poses) > 0:
         tgt_specs = list(req.target_poses)
@@ -626,21 +839,9 @@ def generate(req: GenerateRequest, request: Request):
     else:
         tgt_specs = []
 
-    if mode == "pose_inbetweening" and len(tgt_specs) == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="mode='pose_inbetweening' requires 'target_poses' (1-4 poses) or 'end_pose'.",
-        )
-    if len(tgt_specs) > MODEL_TARGET_SLOTS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"At most {MODEL_TARGET_SLOTS} target_poses are supported, got {len(tgt_specs)}.",
-        )
-
-    context_poses = [_resolve_pose_spec(s, engine.rest_local_offsets) for s in ctx_specs]
     target_poses = (
-        [_resolve_pose_spec(s, engine.rest_local_offsets) for s in tgt_specs]
-        if mode == "pose_inbetweening"
+        _resolve_pose_specs(tgt_specs, engine.rest_local_offsets, MODEL_TARGET_SLOTS, "target_poses")
+        if (mode == "pose_inbetweening" and len(tgt_specs) > 0)
         else []
     )
 
@@ -665,6 +866,31 @@ def generate(req: GenerateRequest, request: Request):
         if num_bricks < 1 or num_bricks > 25:
             raise HTTPException(status_code=400, detail="options.num_bricks must be between 1 and 25.")
 
+    context_placement = _parse_placement_option(opts.get("context_placement"), "options.context_placement")
+    target_placement = _parse_placement_option(opts.get("target_placement"), "options.target_placement")
+    condition_global_root = _parse_optional_bool(opts, "condition_global_root", True)
+    condition_local_root = _parse_optional_bool(opts, "condition_local_root", True)
+    condition_local_poses = _parse_optional_bool(opts, "condition_local_poses", True)
+    waypoints = _parse_waypoints_option(
+        opts.get("waypoints"),
+        rest_local_offsets=engine.rest_local_offsets,
+        default_cond_gr=condition_global_root,
+        default_cond_lr=condition_local_root,
+        default_cond_lp=condition_local_poses,
+    )
+
+    if mode == "pose_inbetweening" and len(target_poses) == 0:
+        allow_root_steering = target_placement is not None and not condition_local_poses
+        allow_waypoints = waypoints is not None and len(waypoints) > 0
+        if not allow_root_steering and not allow_waypoints:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "mode='pose_inbetweening' requires 'target_poses' (1-4 poses), 'end_pose', "
+                    "'options.target_placement' with condition_local_poses=false, or 'options.waypoints'."
+                ),
+            )
+
     post_processing = True if req.post_processing is None else bool(req.post_processing)
 
     with _STATE["lock"]:
@@ -681,6 +907,12 @@ def generate(req: GenerateRequest, request: Request):
                 transition_early_by_frames=transition_early,
                 ik_pin_mask=ik_pin_mask,
                 num_bricks=num_bricks,
+                context_placement=context_placement,
+                target_placement=target_placement,
+                condition_global_root=condition_global_root,
+                condition_local_root=condition_local_root,
+                condition_local_poses=condition_local_poses,
+                waypoints=waypoints,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

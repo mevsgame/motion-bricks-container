@@ -26,8 +26,8 @@ Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8002/docs`
 | `GET` | `/files` | List generated `.npz` files in `/data/outputs` |
 | `GET` | `/files/{filename}` | Download a generated `.npz` file |
 | `GET` | `/poses` | List saved reference poses in `/data/outputs/poses` |
-| `POST` | `/poses` | Extract a single frame from an output `.npz` and save it as a named SOMA-30 pose |
-| `POST` | `/poses/upload` | Upload a SOMA-30 or Kimodo SOMA-77 `.npz` (multipart) and save a frame as a named SOMA-30 pose |
+| `POST` | `/poses` | Extract 1–4 consecutive frames from an output `.npz` and save as a named SOMA-30 pose/slice |
+| `POST` | `/poses/upload` | Upload a SOMA-30 or Kimodo SOMA-77 `.npz` (multipart) and save 1–4 frames as a named SOMA-30 pose/slice |
 | `DELETE` | `/poses/{name}` | Delete a saved pose |
 | `POST` | `/generate` | Generate SOMA-30 motion via `pose_inbetweening` or `pose_continuation` |
 
@@ -77,7 +77,13 @@ Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8002/docs`
       "heading_alignment",
       "transition_early_by_frames",
       "ik_pin_mask",
-      "num_bricks"
+      "num_bricks",
+      "context_placement",
+      "target_placement",
+      "condition_global_root",
+      "condition_local_root",
+      "condition_local_poses",
+      "waypoints"
     ]
   }
 }
@@ -125,12 +131,15 @@ Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8002/docs`
 
 Both **30-joint SOMA-30** and **77-joint Kimodo SOMA-77** `.npz` files are accepted. When a 77-joint `.npz` is uploaded or referenced, its global rotations and joint positions are projected onto the exact 30 SOMA-30 joints, local rotations are recomputed so intermediate finger chains collapse accurately, and 6-channel foot contacts are mapped to the 4 SOMA-30 foot channels.
 
+Both `POST /poses/upload` and `POST /poses` accept an optional `frame_count` (`1`–`4`, default `1`) to extract a consecutive multi-frame velocity-bearing slice `[frame : frame + frame_count]` (clamped cleanly if near the end of the clip). When referenced in `start_pose`, `end_pose`, `context_poses`, `target_poses`, or `options.waypoints`, any `K`-frame saved pose is automatically expanded into `K` sequential frames (100% backward-compatible with `K=1`).
+
 ### `POST /poses/upload` (multipart/form-data)
 
 ```bash
 curl -s -X POST http://127.0.0.1:8002/poses/upload \
   -F "name=start_idle" \
   -F "frame=0" \
+  -F "frame_count=4" \
   -F "file=@kimodo_77joint_clip.npz"
 ```
 
@@ -140,6 +149,7 @@ Response:
   "name": "start_idle",
   "file": "start_idle.npz",
   "frame": 0,
+  "frame_count": 4,
   "num_joints": 30,
   "source_num_joints": 77
 }
@@ -147,13 +157,14 @@ Response:
 
 ### `POST /poses` (JSON)
 
-Extract a frame from an existing file in `/data/outputs`:
+Extract 1–4 frames from an existing file in `/data/outputs`:
 
 ```json
 {
   "name": "end_walk",
   "file": "motion_1733580000_a1b2c3.npz",
-  "frame": -1
+  "frame": -4,
+  "frame_count": 4
 }
 ```
 
@@ -166,10 +177,10 @@ Extract a frame from an existing file in `/data/outputs`:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `mode` | `string \| null` | `"pose_inbetweening"` | `"pose_inbetweening"` (context -> target) or `"pose_continuation"` (context only) |
-| `start_pose` | `string \| {file, frame} \| null` | `null` | Single context pose; used if `context_poses` is omitted |
-| `end_pose` | `string \| {file, frame} \| null` | `null` | Single target pose; used if `target_poses` is omitted |
-| `context_poses` | `list[string \| {file, frame}] \| null` | `null` | 1 to 4 context poses at 30 Hz (overrides `start_pose`) |
-| `target_poses` | `list[string \| {file, frame}] \| null` | `null` | 1 to 4 target poses at 30 Hz for `pose_inbetweening` (overrides `end_pose`) |
+| `start_pose` | `string \| {file, frame, frame_count?} \| null` | `null` | Context pose or 1–4 frame slice; used if `context_poses` is omitted |
+| `end_pose` | `string \| {file, frame, frame_count?} \| null` | `null` | Target pose or 1–4 frame slice; used if `target_poses` is omitted (optional for root-only steering or `options.waypoints`) |
+| `context_poses` | `list[string \| {file, frame, frame_count?}] \| null` | `null` | 1 to 4 context pose frames at 30 Hz (multi-frame saved poses auto-expand; overrides `start_pose`) |
+| `target_poses` | `list[string \| {file, frame, frame_count?}] \| null` | `null` | 1 to 4 target pose frames at 30 Hz for `pose_inbetweening` (multi-frame saved poses auto-expand; overrides `end_pose`) |
 | `num_frames` | `int \| null` | `42` | Desired output length in frames (`18`–`450`). Lengths `> 58` automatically chain multiple bricks |
 | `duration` | `float \| null` | `null` | Alternative to `num_frames`, converted at `30.0` FPS (`0.6`–`15.0` s) |
 | `post_processing` | `bool \| null` | `true` | Apply smooth endpoint diff correction (`correct_generated_diff`) |
@@ -186,6 +197,12 @@ Extract a frame from an existing file in `/data/outputs`:
 | `transition_early_by_frames` | `int` | `0` | Trim tail frames before advancing to the next brick during multi-brick chaining |
 | `ik_pin_mask` | `list[bool] \| int \| dict \| list[str]` | `null` | Optional limb pin mask (`[left_foot, right_foot, left_hand, right_hand]`) for endpoint IK stabilization |
 | `num_bricks` | `int` | auto | Explicit brick count override (`1`–`25`) |
+| `context_placement` | `{position_xz?: [float, float], yaw?: float}` | `null` | Rigid world placement applied to context poses (anchor = last context frame); `yaw` is radians CCW around `+Y` |
+| `target_placement` | `{position_xz?: [float, float], yaw?: float}` | `null` | Rigid world placement applied to target poses (anchor = first target frame); also enables root-only steering when `condition_local_poses=false` and `target_poses`/`end_pose` are omitted |
+| `condition_global_root` | `bool` | `true` | Enable target global root conditioning (`has_global_root_values`) and end-root diff correction |
+| `condition_local_root` | `bool` | `true` | Enable target local root velocity conditioning (`has_local_root_values`) across multi-frame target slices |
+| `condition_local_poses` | `bool` | `true` | Enable target local pose conditioning (`has_local_poses`) and end-rotation diff correction; set `false` with `target_placement` for root-only steering |
+| `waypoints` | `list[object]` | `null` | Explicit multi-brick waypoint targets: `{frame?, pose?, poses?, position_xz?, yaw?, condition_global_root?, condition_local_root?, condition_local_poses?, ik_pin_mask?}`. Splits brick spans at waypoint frames and auto-subdivides any span `> 58` frames |
 
 ### Response Headers (All Successful Responses)
 

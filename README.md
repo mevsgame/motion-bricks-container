@@ -7,8 +7,8 @@ Containerized **NVIDIA MotionBricks** (`nvidia/MotionBricks` / `NVlabs/motionbri
   - **NVIDIA CUDA** via `Containerfile.cuda` (`onnxruntime-gpu`, optional TensorRT EP with persistent `/data/trt_cache`).
   - **Intel Arc / iGPU (XPU)** via `Containerfile.xpu` (`onnxruntime-openvino` on Arch Linux + `intel-compute-runtime`).
   - **CPU fallback** via `--profile cpu` or `MOTIONBRICKS_BACKEND=cpu` — works out of the box without any GPU.
-- **Pose-conditioned, NOT text-to-motion:** fills smoothly between 1–4 context poses and 1–4 target poses (`pose_inbetweening`) or continues motion from 1–4 context poses (`pose_continuation`) at **30 FPS** on **SOMA-30** (`18–58` frames per brick, automatically chained up to `450` frames).
-- **Direct Kimodo interoperability:** `/poses` and `/poses/upload` accept both **SOMA-30** (30-joint) and **Kimodo SOMA-77** (77-joint) `.npz` files, projecting SOMA-77 poses into canonical SOMA-30 automatically.
+- **Pose-conditioned, NOT text-to-motion:** fills smoothly between 1–4 context poses and 1–4 target poses (`pose_inbetweening`), supports rigid world placement (`context_placement` / `target_placement`), explicit conditioning masks & root-only steering (`condition_global_root` / `condition_local_root` / `condition_local_poses`), multi-brick waypoint chaining (`waypoints`), and open-ended motion continuation (`pose_continuation`) at **30 FPS** on **SOMA-30** (`18–58` frames per brick, automatically chained up to `450` frames).
+- **Direct Kimodo interoperability & multi-frame pose slices:** `/poses` and `/poses/upload` accept both **SOMA-30** (30-joint) and **Kimodo SOMA-77** (77-joint) `.npz` files with optional `frame_count` (`1`–`4`), projecting SOMA-77 poses into canonical SOMA-30 automatically and expanding `K`-frame slices on generation.
 - **No Hugging Face token required:** `nvidia/MotionBricks` is public (`gated: false`).
 
 ---
